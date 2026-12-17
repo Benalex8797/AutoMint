@@ -78,6 +78,8 @@ pub enum DataKey {
     Initialized,
     // Authorized writer set (accrual + bot_nft) for #318 gating.
     Writers,
+    /// Ledger timestamp of the user's last `change_username` (#1566).
+    UsernameChangedAt(Address),
 }
 
 
@@ -169,9 +171,14 @@ pub enum RegistryError {
     /// The username is empty or longer than 32 bytes. Distinct from
     /// `UsernameTaken`, which means a valid name is already in use.
     InvalidUsername = 12,
+    /// `change_username` called again before
+    /// [`USERNAME_CHANGE_COOLDOWN`] seconds have passed (#1566).
+    UsernameChangeTooSoon = 13,
 }
 
 const PAGE_SIZE: u32 = 200;
+/// Minimum seconds between two `change_username` calls by one user (#1566).
+pub const USERNAME_CHANGE_COOLDOWN: u64 = 7 * 24 * 60 * 60;
 const MAX_POINTS_PER_CALL: u64 = 10_000_000;
 const LEDGER_BUMP: u32 = 120960;
 const LEDGER_THRESHOLD: u32 = 103680;
@@ -1241,6 +1248,67 @@ impl RegistryContract {
             (symbol_short!("unreg"), user.clone()),
             tombstone.total_points,
         );
+        Ok(())
+    }
+
+    /// Change the caller's username (#1566). The new name follows the same
+    /// rules as [`Self::register`] (1–32 bytes, unique case-insensitively);
+    /// the old name is freed so anyone can register it. A user may rename
+    /// once per [`USERNAME_CHANGE_COOLDOWN`]; the first rename is always
+    /// allowed. Changing only the casing keeps the same slot.
+    ///
+    /// Emits `rename` with `(old_username, new_username)` (normalized).
+    ///
+    /// Auth: `user.require_auth()`.
+    ///
+    /// Errors: `NotRegistered`, `InvalidUsername`, `UsernameTaken`,
+    /// `UsernameChangeTooSoon`.
+    pub fn change_username(
+        env: Env,
+        user: Address,
+        new_username: String,
+    ) -> Result<(), RegistryError> {
+        user.require_auth();
+        let mut profile: UserProfile = env
+            .storage()
+            .persistent()
+            .get(&DataKey::UserProfile(user.clone()))
+            .ok_or(RegistryError::NotRegistered)?;
+        if new_username.is_empty() || new_username.len() > 32 {
+            return Err(RegistryError::InvalidUsername);
+        }
+
+        let now = env.ledger().timestamp();
+        let changed_key = DataKey::UsernameChangedAt(user.clone());
+        if let Some(last) = env.storage().persistent().get::<_, u64>(&changed_key) {
+            if now < last.saturating_add(USERNAME_CHANGE_COOLDOWN) {
+                return Err(RegistryError::UsernameChangeTooSoon);
+            }
+        }
+
+        let normalized = Self::ascii_lower(&env, &new_username);
+        let old = profile.username.clone();
+        if normalized != old {
+            let new_key = DataKey::Username(normalized.clone());
+            if env.storage().persistent().has(&new_key) {
+                return Err(RegistryError::UsernameTaken);
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Username(old.clone()));
+            env.storage().persistent().set(&new_key, &user);
+        }
+
+        profile.username = normalized.clone();
+        profile.display_name = new_username;
+        Self::persist_profile(&env, &user, &profile);
+        env.storage().persistent().set(&changed_key, &now);
+        env.storage()
+            .persistent()
+            .extend_ttl(&changed_key, LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        env.events()
+            .publish((symbol_short!("rename"), user), (old, normalized));
         Ok(())
     }
 
@@ -3066,6 +3134,100 @@ mod test {
         assert!(
             reg.is_err(),
             "archived entry must fail, not read as unregistered"
+        );
+    }
+
+    // #1566: rename frees the old name, claims the new one, emits `rename`.
+    #[test]
+    fn test_change_username_frees_old_name_and_emits_event() {
+        let (env, _admin, client) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.register(&alice, &String::from_str(&env, "Alice"));
+        let before = env.events().all().len();
+
+        client.change_username(&alice, &String::from_str(&env, "Alicia"));
+        assert_eq!(env.events().all().len(), before + 1);
+        let profile = client.get_user(&alice);
+        assert_eq!(profile.username, String::from_str(&env, "alicia"));
+        assert_eq!(profile.display_name, String::from_str(&env, "Alicia"));
+
+        // The old name is free again, the new one is taken.
+        client.register(&bob, &String::from_str(&env, "alice"));
+        let carol = Address::generate(&env);
+        assert_eq!(
+            client.try_register(&carol, &String::from_str(&env, "ALICIA")),
+            Err(Ok(RegistryError::UsernameTaken))
+        );
+    }
+
+    // #1566: only one rename per cooldown period.
+    #[test]
+    fn test_change_username_enforces_cooldown() {
+        let (env, _admin, client) = setup();
+        let alice = Address::generate(&env);
+        client.register(&alice, &String::from_str(&env, "alice"));
+        client.change_username(&alice, &String::from_str(&env, "first"));
+
+        env.ledger()
+            .with_mut(|l| l.timestamp += USERNAME_CHANGE_COOLDOWN - 1);
+        assert_eq!(
+            client.try_change_username(&alice, &String::from_str(&env, "second")),
+            Err(Ok(RegistryError::UsernameChangeTooSoon))
+        );
+        assert_eq!(
+            client.get_user(&alice).username,
+            String::from_str(&env, "first")
+        );
+
+        env.ledger().with_mut(|l| l.timestamp += 1);
+        client.change_username(&alice, &String::from_str(&env, "second"));
+        assert_eq!(
+            client.get_user(&alice).username,
+            String::from_str(&env, "second")
+        );
+    }
+
+    // #1566: taken, invalid and unregistered cases are rejected.
+    #[test]
+    fn test_change_username_rejects_taken_invalid_and_unregistered() {
+        let (env, _admin, client) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.register(&alice, &String::from_str(&env, "alice"));
+        client.register(&bob, &String::from_str(&env, "bob"));
+
+        assert_eq!(
+            client.try_change_username(&alice, &String::from_str(&env, "BOB")),
+            Err(Ok(RegistryError::UsernameTaken))
+        );
+        assert_eq!(
+            client.try_change_username(&alice, &String::from_str(&env, "")),
+            Err(Ok(RegistryError::InvalidUsername))
+        );
+        let stranger = Address::generate(&env);
+        assert_eq!(
+            client.try_change_username(&stranger, &String::from_str(&env, "free")),
+            Err(Ok(RegistryError::NotRegistered))
+        );
+        // A failed attempt does not start the cooldown.
+        client.change_username(&alice, &String::from_str(&env, "alice2"));
+    }
+
+    // #1566: a casing-only rename keeps the same uniqueness slot.
+    #[test]
+    fn test_change_username_case_only_keeps_slot() {
+        let (env, _admin, client) = setup();
+        let alice = Address::generate(&env);
+        client.register(&alice, &String::from_str(&env, "alice"));
+        client.change_username(&alice, &String::from_str(&env, "ALICE"));
+        let profile = client.get_user(&alice);
+        assert_eq!(profile.username, String::from_str(&env, "alice"));
+        assert_eq!(profile.display_name, String::from_str(&env, "ALICE"));
+        let bob = Address::generate(&env);
+        assert_eq!(
+            client.try_register(&bob, &String::from_str(&env, "alice")),
+            Err(Ok(RegistryError::UsernameTaken))
         );
     }
 }
