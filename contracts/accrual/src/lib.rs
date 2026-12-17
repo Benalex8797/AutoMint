@@ -134,7 +134,14 @@ pub enum AccrualError {
     /// An overlapping (reentrant) claim reached the entry while an earlier
     /// claim was still in flight.
     OverlappingClaim = 16,
+    /// More than [`MAX_FREEZE_BATCH`] addresses were passed to
+    /// `freeze_batch` or `unfreeze_batch` (#1565).
+    BatchTooLarge = 17,
 }
+
+/// Maximum number of users `freeze_batch` / `unfreeze_batch` accept in one
+/// call (#1565), so a single admin call stays within the resource budget.
+pub const MAX_FREEZE_BATCH: u32 = 50;
 
 /// Error code carried by a failed cross-contract call: `0` on success, the
 /// callee's `#[contracterror]` discriminant on a typed failure, `999` when the
@@ -170,6 +177,22 @@ fn is_frozen(env: &Env, user: &Address) -> bool {
         .persistent()
         .get(&DataKey::Frozen(user.clone()))
         .unwrap_or(false)
+}
+
+/// Set or clear the freeze flag for `user` and emit `freeze` with the new
+/// state. Shared by the single and batch admin entry points.
+fn set_frozen(env: &Env, user: &Address, frozen: bool) {
+    let key = DataKey::Frozen(user.clone());
+    if frozen {
+        env.storage().persistent().set(&key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
+    } else {
+        env.storage().persistent().remove(&key);
+    }
+    env.events()
+        .publish((symbol_short!("freeze"), user.clone()), frozen);
 }
 
 fn require_unfrozen(env: &Env, user: &Address) -> Result<(), AccrualError> {
@@ -426,15 +449,7 @@ impl AccrualContract {
     /// no admin.
     pub fn freeze(env: Env, user: Address) -> Result<(), AccrualError> {
         require_admin(&env)?;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Frozen(user.clone()), &true);
-        env.storage().persistent().extend_ttl(
-            &DataKey::Frozen(user.clone()),
-            LEDGER_THRESHOLD,
-            LEDGER_BUMP,
-        );
-        env.events().publish((symbol_short!("freeze"), user), true);
+        set_frozen(&env, &user, true);
         Ok(())
     }
 
@@ -445,11 +460,47 @@ impl AccrualContract {
     /// no admin.
     pub fn unfreeze(env: Env, user: Address) -> Result<(), AccrualError> {
         require_admin(&env)?;
-        env.storage()
-            .persistent()
-            .remove(&DataKey::Frozen(user.clone()));
-        env.events().publish((symbol_short!("freeze"), user), false);
+        set_frozen(&env, &user, false);
         Ok(())
+    }
+
+    /// Admin-only: freeze every address in `users` in one call (#1565).
+    /// Emits one `freeze` event (`true`) per address. All-or-nothing: an
+    /// oversized batch is rejected before any user is touched.
+    ///
+    /// Errors: `BatchTooLarge` above [`MAX_FREEZE_BATCH`] entries,
+    /// `NotInitialized` when the contract has no admin.
+    pub fn freeze_batch(env: Env, users: Vec<Address>) -> Result<(), AccrualError> {
+        require_admin(&env)?;
+        if users.len() > MAX_FREEZE_BATCH {
+            return Err(AccrualError::BatchTooLarge);
+        }
+        for user in users.iter() {
+            set_frozen(&env, &user, true);
+        }
+        Ok(())
+    }
+
+    /// Admin-only: unfreeze every address in `users` in one call (#1565).
+    /// Emits one `freeze` event (`false`) per address.
+    ///
+    /// Errors: `BatchTooLarge` above [`MAX_FREEZE_BATCH`] entries,
+    /// `NotInitialized` when the contract has no admin.
+    pub fn unfreeze_batch(env: Env, users: Vec<Address>) -> Result<(), AccrualError> {
+        require_admin(&env)?;
+        if users.len() > MAX_FREEZE_BATCH {
+            return Err(AccrualError::BatchTooLarge);
+        }
+        for user in users.iter() {
+            set_frozen(&env, &user, false);
+        }
+        Ok(())
+    }
+
+    /// Whether `user` is currently frozen by [`Self::freeze`] or
+    /// [`Self::freeze_batch`]. Read-only.
+    pub fn is_user_frozen(env: Env, user: Address) -> bool {
+        is_frozen(&env, &user)
     }
     /// Settle points earned since `last_claim_ts` into `carry_points` and
     /// `lifetime_points`, then refresh `rate` from the bot_nft contract's
@@ -2561,5 +2612,90 @@ mod settle_tests {
         advance(&d.env, 5 * HOUR);
         assert_eq!(accrual.claim(&alice, &d.token_id, &d.registry_id), 5);
         assert_eq!(accrual.claim(&bob, &d.token_id, &d.registry_id), 5);
+    }
+
+    // #1565: admin can freeze and unfreeze several users in one call.
+    #[test]
+    fn freeze_batch_and_unfreeze_batch_toggle_every_user() {
+        let d = deploy_all(Env::default());
+        let accrual = AccrualContractClient::new(&d.env, &d.accrual_id);
+        let a = accruing_user(&d, "batch_a");
+        let b = accruing_user(&d, "batch_b");
+        let users = Vec::from_array(&d.env, [a.clone(), b.clone()]);
+
+        let before = d.env.events().all().len();
+        accrual.freeze_batch(&users);
+        assert_eq!(d.env.events().all().len(), before + 2);
+        assert!(accrual.is_user_frozen(&a));
+        assert!(accrual.is_user_frozen(&b));
+        assert_eq!(accrual.try_sync_rate(&a), Err(Ok(AccrualError::Frozen)));
+
+        accrual.unfreeze_batch(&users);
+        assert!(!accrual.is_user_frozen(&a));
+        assert!(!accrual.is_user_frozen(&b));
+        accrual.sync_rate(&a);
+    }
+
+    // #1565: the batch size is capped and an oversized batch changes nothing.
+    #[test]
+    fn freeze_batch_rejects_more_than_cap() {
+        let d = deploy_all(Env::default());
+        let accrual = AccrualContractClient::new(&d.env, &d.accrual_id);
+        let mut users = Vec::new(&d.env);
+        for _ in 0..=MAX_FREEZE_BATCH {
+            users.push_back(Address::generate(&d.env));
+        }
+        assert_eq!(
+            accrual.try_freeze_batch(&users),
+            Err(Ok(AccrualError::BatchTooLarge))
+        );
+        assert!(!accrual.is_user_frozen(&users.get(0).unwrap()));
+        assert_eq!(
+            accrual.try_unfreeze_batch(&users),
+            Err(Ok(AccrualError::BatchTooLarge))
+        );
+    }
+
+    // #1568: a freeze does not free the username; the name only becomes
+    // available once the frozen user unregisters, and the newcomer who takes
+    // it does not inherit the freeze, which stays on the original address.
+    #[test]
+    fn username_freed_by_frozen_user_can_be_reregistered_without_freeze() {
+        let d = deploy_all(Env::default());
+        let accrual = AccrualContractClient::new(&d.env, &d.accrual_id);
+        let registry = RegistryContractClient::new(&d.env, &d.registry_id);
+        let old = Address::generate(&d.env);
+        register_user(&d.env, &d.registry_id, &old, "frozen_name");
+        accrual.freeze(&old);
+
+        let newcomer = Address::generate(&d.env);
+        assert!(registry
+            .try_register(
+                &newcomer,
+                &soroban_sdk::String::from_str(&d.env, "frozen_name")
+            )
+            .is_err());
+
+        registry.unregister(&old);
+        register_user(&d.env, &d.registry_id, &newcomer, "frozen_name");
+        assert_eq!(registry.get_user(&newcomer).address, newcomer);
+        assert!(!accrual.is_user_frozen(&newcomer));
+        assert!(accrual.is_user_frozen(&old));
+    }
+
+    // #1568: a frozen user who unregisters and registers again stays frozen.
+    #[test]
+    fn frozen_user_reregistering_stays_frozen() {
+        let d = deploy_all(Env::default());
+        let accrual = AccrualContractClient::new(&d.env, &d.accrual_id);
+        let registry = RegistryContractClient::new(&d.env, &d.registry_id);
+        let user = Address::generate(&d.env);
+        register_user(&d.env, &d.registry_id, &user, "comeback");
+        accrual.freeze(&user);
+        registry.unregister(&user);
+
+        register_user(&d.env, &d.registry_id, &user, "comeback");
+        assert!(accrual.is_user_frozen(&user));
+        assert_eq!(accrual.try_sync_rate(&user), Err(Ok(AccrualError::Frozen)));
     }
 }

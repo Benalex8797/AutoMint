@@ -1419,6 +1419,67 @@ mod test {
         );
     }
 
+    // #1560: one bad entry anywhere in the batch fails the whole call.
+    #[test]
+    fn test_transfer_batch_negative_entry_mid_batch_is_atomic() {
+        let (env, _admin, client) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        let carol = Address::generate(&env);
+        client.mint(&alice, &1000_i128);
+
+        let recipients = soroban_sdk::vec![&env, bob.clone(), carol.clone(), bob.clone()];
+        let amounts = soroban_sdk::vec![&env, 100_i128, -1_i128, 50_i128];
+        assert_eq!(
+            client.try_transfer_batch(&alice, &recipients, &amounts),
+            Err(Ok(TokenError::NegativeAmount))
+        );
+        assert_eq!(client.balance(&alice), 1000);
+        assert_eq!(client.balance(&bob), 0);
+        assert_eq!(client.balance(&carol), 0);
+    }
+
+    // #1560: a batch of exactly MAX_BATCH_SIZE entries is accepted.
+    #[test]
+    fn test_transfer_batch_accepts_exactly_max_entries() {
+        let (env, _admin, client) = setup();
+        let alice = Address::generate(&env);
+        client.mint(&alice, &(MAX_BATCH_SIZE as i128));
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        let mut amounts = soroban_sdk::Vec::new(&env);
+        for _ in 0..MAX_BATCH_SIZE {
+            recipients.push_back(Address::generate(&env));
+            amounts.push_back(1_i128);
+        }
+
+        client.transfer_batch(&alice, &recipients, &amounts);
+        assert_eq!(client.balance(&alice), 0);
+        assert_eq!(client.balance(&recipients.get(0).unwrap()), 1);
+        assert_eq!(
+            client.balance(&recipients.get(MAX_BATCH_SIZE - 1).unwrap()),
+            1
+        );
+    }
+
+    // #1560: a paused token rejects the whole batch.
+    #[test]
+    fn test_transfer_batch_rejected_while_paused() {
+        let (env, _admin, client) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &100_i128);
+        client.pause();
+
+        let recipients = soroban_sdk::vec![&env, bob.clone()];
+        let amounts = soroban_sdk::vec![&env, 10_i128];
+        assert_eq!(
+            client.try_transfer_batch(&alice, &recipients, &amounts),
+            Err(Ok(TokenError::Paused))
+        );
+        assert_eq!(client.balance(&alice), 100);
+        assert_eq!(client.balance(&bob), 0);
+    }
+
     #[test]
     fn test_burn() {
         let (env, _admin, client) = setup();
