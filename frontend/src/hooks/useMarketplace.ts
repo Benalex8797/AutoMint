@@ -9,6 +9,7 @@ import {
   buildUpdatePriceArgs,
   buildReclaimExpiredArgs,
   buildAcceptOfferArgs,
+  buildMakeOfferArgs,
   buildDismissOfferArgs,
   getOffersForBot,
   getTokenDecimals,
@@ -635,6 +636,48 @@ export function useIncomingOffers() {
 /**
  * Accept an incoming offer on a bot via `accept_offer` (#1409).
  */
+/**
+ * Make an escrowed offer on a bot via `make_offer` (#1408). The offer funds are
+ * escrowed by the marketplace until the seller accepts, the buyer cancels, or it expires.
+ */
+export function useMakeOffer() {
+  const queryClient = useQueryClient();
+  const publicKey = useWalletStore(selectPublicKey);
+
+  return useMutation({
+    mutationFn: async (input: {
+      botId: bigint;
+      amount: bigint;
+      currency: string;
+      expiresAt: bigint;
+    }) => {
+      if (!publicKey) throw new Error("Wallet not connected");
+
+      const txId = newTxId("make_offer");
+      const status = await runTxWithToasts({
+        contractId: CONTRACT_ADDRESSES.marketplace,
+        method: "make_offer",
+        args: buildMakeOfferArgs(publicKey, input.botId, input.amount, input.currency, input.expiresAt),
+        sourceAddress: publicKey,
+        id: "make_offer",
+        label: "make offer",
+        successMessage: "Offer submitted and escrowed!",
+      });
+      trackStatus(txId, "Make Offer", status);
+      return status;
+    },
+    onError: (error: Error) => {
+      toastContractError(error, "marketplace");
+      console.error("Make offer failed:", error);
+    },
+    onSettled: (_data, _error, input) => {
+      queryClient.invalidateQueries({ queryKey: ["botOffers"] });
+      queryClient.invalidateQueries({ queryKey: ["marketplace", "offers", publicKey] });
+      if (input) queryClient.invalidateQueries({ queryKey: qk.botOffers(input.botId) });
+    },
+  });
+}
+
 export function useAcceptOffer() {
   const queryClient = useQueryClient();
   const publicKey = useWalletStore(selectPublicKey);
