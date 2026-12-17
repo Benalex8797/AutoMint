@@ -54,6 +54,8 @@ pub struct AccrualState {
 pub enum DataKey {
     Config,
     Admin,
+    /// Administrator nominated by `propose_admin`.
+    PendingAdmin,
     Initialized,
     BotNft,
     Registry,
@@ -134,6 +136,8 @@ pub enum AccrualError {
     /// An overlapping (reentrant) claim reached the entry while an earlier
     /// claim was still in flight.
     OverlappingClaim = 16,
+    /// No administrator transfer is waiting to be accepted.
+    NoPendingAdmin = 17,
 }
 
 /// Error code carried by a failed cross-contract call: `0` on success, the
@@ -156,13 +160,17 @@ const LEDGER_BUMP: u32 = 120960;
 const LEDGER_THRESHOLD: u32 = 103680;
 
 fn require_admin(env: &Env) -> Result<(), AccrualError> {
-    let admin: Address = env
+    let admin = require_admin_address(env)?;
+    admin.require_auth();
+    Ok(())
+}
+
+fn require_admin_address(env: &Env) -> Result<Address, AccrualError> {
+    env
         .storage()
         .instance()
         .get(&DataKey::Admin)
-        .ok_or(AccrualError::NotInitialized)?;
-    admin.require_auth();
-    Ok(())
+        .ok_or(AccrualError::NotInitialized)
 }
 
 fn is_frozen(env: &Env, user: &Address) -> bool {
@@ -962,6 +970,34 @@ impl AccrualContract {
             .instance()
             .get(&DataKey::Admin)
             .ok_or(AccrualError::NotInitialized)
+    }
+
+    /// Proposes a new accrual administrator. The current administrator remains
+    /// active until the nominee calls [`Self::accept_admin`].
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), AccrualError> {
+        let current = require_admin_address(&env)?;
+        if current == new_admin {
+            return Err(AccrualError::Unauthorized);
+        }
+        env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
+        env.events().publish((symbol_short!("admin_prop"), current), new_admin);
+        Ok(())
+    }
+
+    /// Accepts the pending administrator nomination.
+    pub fn accept_admin(env: Env) -> Result<(), AccrualError> {
+        let pending: Address = env.storage().instance().get(&DataKey::PendingAdmin)
+            .ok_or(AccrualError::NoPendingAdmin)?;
+        pending.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &pending);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.events().publish((symbol_short!("admin_upd"),), pending);
+        Ok(())
+    }
+
+    /// Returns the nominated administrator, when a transfer is pending.
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
     }
 
     /// Settle `user`'s pending points to the registry, bank them into
