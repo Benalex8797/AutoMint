@@ -254,7 +254,7 @@ bot_nft_client.burn(&bot_id, &owner);
 pub fn bump_bot(env: Env, bot_id: u64) -> Result<(), BotNFTError>
 ```
 
-Permissionlessly refresh the persistent storage TTL of `bot_id` and contract instance. Extends the TTL by `LEDGER_BUMP` (120,960 ledgers, ~7 days) when remaining TTL drops below `LEDGER_THRESHOLD` (103,680 ledgers, ~6 days).
+Permissionlessly refresh the persistent storage TTL of `bot_id` and contract instance. Extends the TTL by `LEDGER_BUMP` (3,110,400 ledgers, ~180 days) when remaining TTL drops below `LEDGER_THRESHOLD` (103,680 ledgers, ~6 days).
 
 Errors:
 
@@ -309,6 +309,6 @@ let page_zero = bot_nft_client.get_bots_by_tier(&BotTier::Diamond, &0);
 The contract uses Soroban persistent storage with an active archival prevention policy:
 
 - **`LEDGER_THRESHOLD`**: `103680` ledgers (~6 days at 5s/ledger)
-- **`LEDGER_BUMP`**: `120960` ledgers (~7 days at 5s/ledger)
+- **`LEDGER_BUMP`**: `3110400` ledgers (~180 days at 5s/ledger, network maximum)
 
-Every write path (`initialize`, `mint_basic`, `mint_tier`, `admin_mint`, `transfer`, `burn`) extends the TTL of all modified storage entries (`Bot(id)`, `UserBots(user)`, `TierSupply(tier)`, `TierIndex(tier)`) as well as the contract instance. In addition, `bump_bot` and `bump_user_bots` provide permissionless endpoints so callers or frontends can keep entries alive before the ~7-day window expires without transferring or burning bots.
+Every write path (`initialize`, `mint_basic`, `mint_tier`, `admin_mint`, `transfer`, `burn`) extends the TTL of all modified storage entries (`Bot(id)`, `UserBots(user)`, `TierSupply(tier)`, `TierIndex(tier)`) as well as the contract instance. In addition, `bump_bot` and `bump_user_bots` provide permissionless endpoints so callers or frontends can keep entries alive before the ~180-day window expires without transferring or burning bots.
