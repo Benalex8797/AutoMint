@@ -12,7 +12,7 @@ Operator runbook for deploying the five AutoMint Soroban contracts to Stellar **
 
 | Requirement | Check | Notes |
 |---|---|---|
-| Rust toolchain | `rustc --version` | 1.74+ recommended |
+| Rust toolchain | `rustc --version` | 1.95.0 (pinned in `rust-toolchain.toml`) |
 | `wasm32v1-none` target | `rustup target list --installed \| grep wasm32` | Install with `rustup target add wasm32v1-none` |
 | Stellar CLI | `stellar --version` (v21.4.0) | Install with `cargo install --locked stellar-cli --version 21.4.0` |
 | Network reachability | `curl -s https://horizon-testnet.stellar.org` | Deploy needs outbound HTTPS to Horizon and Soroban RPC |

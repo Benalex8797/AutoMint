@@ -173,8 +173,8 @@ pub enum RegistryError {
 
 const PAGE_SIZE: u32 = 200;
 const MAX_POINTS_PER_CALL: u64 = 10_000_000;
-const LEDGER_BUMP: u32 = 120960;
-const LEDGER_THRESHOLD: u32 = 103680;
+const LEDGER_BUMP: u32 = automint_common::LEDGER_BUMP;
+const LEDGER_THRESHOLD: u32 = automint_common::LEDGER_THRESHOLD;
 
 /// Maximum number of users tracked by the leaderboard (#332).
 pub const LEADERBOARD_SIZE: u32 = 100;

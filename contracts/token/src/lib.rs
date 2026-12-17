@@ -18,7 +18,7 @@
 //! | `State` | Instance | Initialized with the instance maximum TTL; state-changing token calls refresh the instance TTL. |
 //! | `Admin` | Instance | Shares the instance TTL and is refreshed on initialization/admin changes. |
 //! | `TotalSupply` | Persistent | Mint and burn refresh to the 180-day maximum TTL; dormant supply entries may archive. |
-//! | `MaxSupply` | Persistent | Set or removed by the admin; no separate entry TTL refresh is currently applied. |
+//! | `MaxSupply` | Persistent | Set or removed by the admin; reads/writes refresh to the 180-day maximum TTL so the cap cannot expire silently. |
 //! | `Locked` | Persistent | Reserved-balance key; no writer currently exists, and future writes must define a TTL refresh policy. |
 //! | `MintLimit` | Instance | Admin-configured per-window ceiling; a zero ceiling disables the limit. |
 //! | `MintWindow` | Instance | Ledger window start and the amount minted in that window. |
@@ -685,7 +685,14 @@ impl AMTToken {
 
     /// Returns the max supply cap, if set (#339)
     pub fn max_supply(env: Env) -> Option<i128> {
-        env.storage().persistent().get(&DataKey::MaxSupply)
+        let key = DataKey::MaxSupply;
+        let cap: Option<i128> = env.storage().persistent().get(&key);
+        if cap.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
+        }
+        cap
     }
 
     /// Admin-only: set the maximum supply cap. Fails if cap is below current supply (#339)
@@ -706,7 +713,11 @@ impl AMTToken {
         }
 
         if let Some(cap) = new_cap {
-            env.storage().persistent().set(&DataKey::MaxSupply, &cap);
+            let key = DataKey::MaxSupply;
+            env.storage().persistent().set(&key, &cap);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
         } else {
             env.storage().persistent().remove(&DataKey::MaxSupply);
         }

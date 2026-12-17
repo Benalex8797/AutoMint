@@ -373,8 +373,8 @@ const ALL_TIERS: [BotTier; 5] = [
 const LISTING_PAGE_SIZE: u32 = 100;
 /// Maximum index entries examined by one `get_listings_filtered` call.
 const MAX_FILTER_SCAN: u32 = 200;
-const LEDGER_BUMP: u32 = 120960;
-const LEDGER_THRESHOLD: u32 = 103680;
+const LEDGER_BUMP: u32 = automint_common::LEDGER_BUMP;
+const LEDGER_THRESHOLD: u32 = automint_common::LEDGER_THRESHOLD;
 /// Maximum open offers a single bot may carry (#425); bounds the per-bot
 /// index so `get_offers_for_bot` and offer bookkeeping stay O(1) in storage
 /// entries.
