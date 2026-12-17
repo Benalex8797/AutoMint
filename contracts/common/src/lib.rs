@@ -9,10 +9,13 @@
 
 use soroban_sdk::{contracterror, contracttype, Address, Env};
 
-/// TTL bump amount: ~7 days at 5s/ledger
-pub const LEDGER_BUMP: u32 = 120960;
+/// TTL bump amount: the network's maximum entry TTL extension (3,110,400
+/// ledgers, ~180 days at 5s/ledger). All contracts share this value so TTL
+/// policy cannot drift (#1426).
+pub const LEDGER_BUMP: u32 = 3_110_400;
 
-/// TTL extension threshold
+/// TTL extension threshold (~6 days at 5s/ledger). Entries are refreshed
+/// when remaining TTL falls below this value.
 pub const LEDGER_THRESHOLD: u32 = 103680;
 
 /// Extends TTL for a persistent storage key

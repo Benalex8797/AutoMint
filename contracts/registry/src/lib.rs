@@ -1162,7 +1162,7 @@ impl RegistryContract {
     /// Permissionless profile bump for wallet reconnects or stale
     /// registrations (#364). Extends the profile's persistent TTL back to the
     /// maximum live window supported by the network (roughly `LEDGER_BUMP`
-    /// ledgers ≈ 7 days) before archival can claim it. The username mapping
+    /// ledgers, ~180 days) before archival can claim it. The username mapping
     /// is allowed to age out independently.
     ///
     /// Emits `bump` with the user address and current timestamp.

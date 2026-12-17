@@ -203,7 +203,7 @@ Soroban provides three storage tiers: **Instance**, **Persistent**, and **Tempor
 
 ### TTL Retention Constants
 - `LEDGER_THRESHOLD = 103,680` ledgers (~6 days at 5s/ledger)
-- `LEDGER_BUMP = 120,960` ledgers (~7 days at 5s/ledger)
+- `LEDGER_BUMP = 3,110,400` ledgers (~180 days at 5s/ledger, network maximum)
 
 ### Storage Layout per Contract
 

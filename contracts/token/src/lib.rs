@@ -49,7 +49,7 @@
 //! Mutating methods follow one evaluation order: check initialization,
 //! validate arguments, authorize the caller, read state, apply effects, then
 //! emit events. Invalid arguments therefore fail before signature checks.
-use automint_common::{PausableStore, LEDGER_THRESHOLD};
+use automint_common::{PausableStore, LEDGER_BUMP, LEDGER_THRESHOLD};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, token::TokenInterface,
     unwrap::UnwrapOptimized, Address, BytesN, Env, String,
@@ -134,21 +134,12 @@ pub struct MintWindow {
 /// Maximum recipients accepted by [`AMTToken::transfer_batch`].
 pub const MAX_BATCH_SIZE: u32 = 100;
 
-// TTL threshold is shared via automint-common (#337); the bump amount is
-// overridden below (#345).
+// TTL bump/threshold are shared via automint-common (#337, #1426) so all
+// contracts use the same network-maximum TTL policy (3,110,400 ledgers,
+// ~180 days at 5s/ledger).
 
-/// #345: this contract overrides the shared `automint_common::LEDGER_BUMP`
-/// (7 days) with the network's maximum entry TTL extension — 3,110,400
-/// ledgers, ≈180 days / 6 months at the network's ~5s/ledger close time.
-/// Every `extend_ttl` call in this file (instance, total supply, and
-/// balance entries) uses this single constant so none of them can drift
-/// out of sync with one another: if the balance entry outlived the
-/// instance entry, the whole contract would archive out from under a
-/// still-"live" balance anyway.
-const LEDGER_BUMP: u32 = 3_110_400;
-/// #346: same network maximum, reused as the cap on how far out an
-/// `approve()` expiration_ledger may be set.
-const MAX_ALLOWANCE_LEDGERS: u32 = 3_110_400;
+/// #346: cap on how far out an `approve()` expiration_ledger may be set.
+const MAX_ALLOWANCE_LEDGERS: u32 = LEDGER_BUMP;
 
 #[contract]
 pub struct AMTToken;
