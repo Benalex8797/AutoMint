@@ -117,14 +117,14 @@ pub enum TokenError {
     InvalidMintLimit = 17,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct MintLimit {
     pub max_per_window: i128,
     pub window_ledgers: u32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct MintWindow {
     pub window_start_ledger: u32,
@@ -648,6 +648,16 @@ impl AMTToken {
             (max_per_window, window_ledgers),
         );
         Ok(())
+    }
+
+    /// Returns the configured per-window mint rate cap, if set (#1558).
+    pub fn mint_limit(env: Env) -> Option<MintLimit> {
+        env.storage().instance().get(&DataKey::MintLimit)
+    }
+
+    /// Returns the current mint rate-limit window state, if initialized (#1558).
+    pub fn mint_window(env: Env) -> Option<MintWindow> {
+        env.storage().instance().get(&DataKey::MintWindow)
     }
 
     /// Proposes `new_admin` as the next administrator. The current admin
@@ -3386,5 +3396,47 @@ mod auth_tests {
         ctx.client.mint(&recipient, &350);
         assert_eq!(ctx.client.total_supply(), 350);
         assert_eq!(ctx.client.remaining_supply(), Some(650));
+    }
+
+    #[test]
+    fn test_mint_rate_cap_enforced_per_ledger_window_and_resets() {
+        use soroban_sdk::testutils::Ledger;
+        let ctx = setup();
+        ctx.env.mock_all_auths();
+        let recipient = Address::generate(&ctx.env);
+
+        assert_eq!(ctx.client.mint_limit(), None);
+
+        ctx.client.set_mint_limit(&500, &10);
+        assert_eq!(
+            ctx.client.mint_limit(),
+            Some(MintLimit {
+                max_per_window: 500,
+                window_ledgers: 10,
+            })
+        );
+
+        ctx.client.mint(&recipient, &300);
+        ctx.client.mint(&recipient, &200);
+        assert_eq!(
+            ctx.client.mint_window().map(|w| w.minted_in_window),
+            Some(500)
+        );
+
+        // Exceeding the per-window cap within the same ledger window fails.
+        assert_eq!(
+            ctx.client.try_mint(&recipient, &1),
+            Err(Ok(TokenError::MintLimitExceeded))
+        );
+
+        // Advancing past the ledger window resets the counter and allows minting again.
+        let next_ledger = ctx.env.ledger().sequence() + 10;
+        ctx.env.ledger().set_sequence_number(next_ledger);
+        ctx.client.mint(&recipient, &250);
+        assert_eq!(ctx.client.total_supply(), 750);
+        assert_eq!(
+            ctx.client.mint_window().map(|w| w.minted_in_window),
+            Some(250)
+        );
     }
 }
