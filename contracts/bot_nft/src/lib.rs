@@ -136,6 +136,8 @@ pub enum DataKey {
     BaseUri,
     /// Count of failed registry syncs
     RegistryFailCount,
+    /// Set by admin to allow one re-pointing of the registry or accrual (#1423).
+    MigrationOpen,
 }
 
 /// Stored data for a single-token approval.
@@ -181,6 +183,8 @@ pub enum BotNFTError {
     NotApproved = 19,
     /// The requested tier rate is zero or outside the permitted adjustment band.
     InvalidRate = 20,
+    /// Re-pointing an initialized registry or accrual address needs an open migration (#1423).
+    MigrationRequired = 21,
 }
 
 const LEDGER_BUMP: u32 = 120960;
@@ -200,6 +204,25 @@ pub const TIER_PAGE_SIZE: u32 = 10;
 const MAX_DETAILED_BOTS: usize = 50;
 /// Maximum `limit` accepted by `get_bots_range` (#391).
 const MAX_RANGE_LIMIT: u32 = 100;
+
+/// Cross-contract addresses (registry, accrual) may be set once. Replacing an
+/// existing address requires an admin-opened migration, which is consumed by
+/// the change (ADR 0005, #1423).
+fn require_migration_or_first_set(env: &Env, key: &DataKey) -> Result<(), BotNFTError> {
+    if !env.storage().instance().has(key) {
+        return Ok(());
+    }
+    if env
+        .storage()
+        .instance()
+        .get::<_, bool>(&DataKey::MigrationOpen)
+        .unwrap_or(false)
+    {
+        env.storage().instance().remove(&DataKey::MigrationOpen);
+        return Ok(());
+    }
+    Err(BotNFTError::MigrationRequired)
+}
 
 #[contract]
 pub struct BotNFTContract;
@@ -269,6 +292,7 @@ impl BotNFTContract {
             .get(&DataKey::Admin)
             .ok_or(BotNFTError::NotInitialized)?;
         admin.require_auth();
+        require_migration_or_first_set(&env, &DataKey::Accrual)?;
         env.storage().instance().set(&DataKey::Accrual, &accrual);
         Ok(())
     }
@@ -1079,13 +1103,15 @@ impl BotNFTContract {
         if name.len() > 24 {
             return Err(BotNFTError::NicknameTooLong);
         }
-        stored.nickname = if name.is_empty() { None } else { Some(name) };
+        let owner = stored.owner.clone();
+        stored.nickname = if name.is_empty() { None } else { Some(name.clone()) };
         env.storage()
             .persistent()
             .set(&DataKey::Bot(bot_id), &stored);
         env.storage()
             .persistent()
             .extend_ttl(&DataKey::Bot(bot_id), LEDGER_THRESHOLD, LEDGER_BUMP);
+        env.events().publish((symbol_short!("rename"), owner, bot_id), name);
         Ok(())
     }
 
@@ -1142,6 +1168,25 @@ impl BotNFTContract {
 
     // ─── Issue #387: Registry management ─────────────────────────────────
 
+    /// Admin-only: open a one-shot migration that lets the next `set_registry`
+    /// or `set_accrual` call replace an already-set address (#1423).
+    ///
+    /// Auth: admin only.
+    ///
+    /// Errors: `NotInitialized` when no admin is recorded.
+    pub fn open_migration(env: Env) -> Result<(), BotNFTError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(BotNFTError::NotInitialized)?;
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::MigrationOpen, &true);
+        env.events()
+            .publish((symbol_short!("migr_opn"),), admin);
+        Ok(())
+    }
+
     /// Get the current registry address.
     pub fn registry(env: Env) -> Result<Address, BotNFTError> {
         env.storage()
@@ -1158,6 +1203,7 @@ impl BotNFTContract {
             .get(&DataKey::Admin)
             .ok_or(BotNFTError::NotInitialized)?;
         admin.require_auth();
+        require_migration_or_first_set(&env, &DataKey::Registry)?;
         env.storage().instance().set(&DataKey::Registry, &registry);
         env.events()
             .publish((symbol_short!("registry"),), (admin, registry));
