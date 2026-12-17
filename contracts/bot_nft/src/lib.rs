@@ -191,8 +191,8 @@ pub enum BotNFTError {
     NoPendingAdmin = 22,
 }
 
-const LEDGER_BUMP: u32 = 120960;
-const LEDGER_THRESHOLD: u32 = 103680;
+const LEDGER_BUMP: u32 = automint_common::LEDGER_BUMP;
+const LEDGER_THRESHOLD: u32 = automint_common::LEDGER_THRESHOLD;
 /// Maximum number of bots that may be minted per tier (supply cap).
 const MAX_TIER_SUPPLY: u64 = 50;
 /// Maximum number of free Basic bots a single account may mint.
@@ -1126,7 +1126,7 @@ impl BotNFTContract {
         env.storage().instance().get(&DataKey::Supply).unwrap_or(0)
     }
 
-    /// Supply of bots for a specific tier. Reads the same persistent key
+    /// Supply of bots for a specific tier. Reads the persistent key
     /// that `mint`/`burn` maintain.
     pub fn tier_supply(env: Env, tier: BotTier) -> u64 {
         Self::read_tier_supply(&env, tier)
@@ -1373,9 +1373,9 @@ impl BotNFTContract {
         Ok(id)
     }
 
-    /// Number of bots minted for a given tier (supply tracking). Reads the
-    /// persistent key that `do_mint`/`burn` maintain; the public
-    /// `tier_supply` entrypoint reads a different (instance) key.
+    /// Number of bots minted for a given tier (supply tracking). Single
+    /// source of truth for tier supply; both internal callers and the public
+    /// `tier_supply` entrypoint read this persistent key.
     fn read_tier_supply(env: &Env, tier: BotTier) -> u64 {
         env.storage()
             .persistent()

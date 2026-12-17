@@ -160,8 +160,8 @@ fn invoke_err_code(
     }
 }
 
-const LEDGER_BUMP: u32 = 120960;
-const LEDGER_THRESHOLD: u32 = 103680;
+const LEDGER_BUMP: u32 = automint_common::LEDGER_BUMP;
+const LEDGER_THRESHOLD: u32 = automint_common::LEDGER_THRESHOLD;
 
 fn require_admin(env: &Env) -> Result<(), AccrualError> {
     let admin = require_admin_address(env)?;
