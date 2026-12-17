@@ -1,4 +1,4 @@
-import { Contract, TransactionBuilder, scValToNative, xdr, rpc } from "@stellar/stellar-sdk";
+import { Contract, Operation, TransactionBuilder, scValToNative, xdr, rpc } from "@stellar/stellar-sdk";
 import { toast } from "sonner";
 import {
   BASE_FEE,
@@ -213,6 +213,31 @@ async function submitTxWithHash(
 }
 
 /**
+ * Submit a `RestoreFootprint` transaction for the archived entries reported by
+ * a simulation (#1427). The fee is the preamble's minimum resource fee plus the
+ * base fee, as the Stellar docs prescribe for restore transactions. Resolves
+ * once the network reports the restore as successful.
+ */
+async function restoreArchivedEntries(
+  preamble: rpc.Api.RestorePreamble,
+  sourceAddress: string,
+): Promise<void> {
+  const account = await rpcCall((server) => server.getAccount(sourceAddress));
+
+  const restoreTx = new TransactionBuilder(account, {
+    fee: (Number(preamble.minResourceFee) + Number(BASE_FEE)).toString(),
+    networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
+  })
+    .setSorobanData(preamble.transactionData.build())
+    .addOperation(Operation.restoreFootprint({}))
+    .setTimeout(TX_TIMEOUT)
+    .build();
+
+  const signedXdr = await signTx(restoreTx.toXDR(), sourceAddress);
+  await submitTxWithHash(signedXdr);
+}
+
+/**
  * Poll an accepted transaction with exponential backoff and a hard timeout,
  * settling its persisted history entry on SUCCESS / FAILED.
  */
@@ -348,7 +373,7 @@ async function executeTransactionInternal(
   const contract = new Contract(contractId);
   const account = await rpcCall((server) => server.getAccount(sourceAddress));
 
-  const tx = new TransactionBuilder(account, {
+  let tx = new TransactionBuilder(account, {
     fee: BASE_FEE,
     networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
   })
@@ -358,7 +383,7 @@ async function executeTransactionInternal(
 
   onStatus?.({ stage: "simulating" });
 
-  const simResult = await rpcCall((server) => server.simulateTransaction(tx));
+  let simResult = await rpcCall((server) => server.simulateTransaction(tx));
 
   if (rpc.Api.isSimulationError(simResult)) {
     const errorMsg = `Simulation failed for ${method}: ${simResult.error}`;
@@ -367,6 +392,37 @@ async function executeTransactionInternal(
       error: errorMsg,
     });
     throw new Error(errorMsg);
+  }
+
+  // Archived contract entries (ledger TTL expired) come back as a restore
+  // preamble instead of a result. Restore them first, then simulate again on a
+  // fresh sequence number, since the restore transaction consumed one (#1427).
+  if (rpc.Api.isSimulationRestore(simResult)) {
+    onStatus?.({ stage: "building" });
+    await restoreArchivedEntries(simResult.restorePreamble, sourceAddress);
+
+    const refreshed = await rpcCall((server) => server.getAccount(sourceAddress));
+    tx = new TransactionBuilder(refreshed, {
+      fee: BASE_FEE,
+      networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
+    })
+      .addOperation(contract.call(method, ...args))
+      .setTimeout(TX_TIMEOUT)
+      .build();
+
+    onStatus?.({ stage: "simulating" });
+    simResult = await rpcCall((server) => server.simulateTransaction(tx));
+
+    if (rpc.Api.isSimulationError(simResult)) {
+      const errorMsg = `Simulation failed for ${method} after restore: ${simResult.error}`;
+      onStatus?.({ stage: "error", error: errorMsg });
+      throw new Error(errorMsg);
+    }
+    if (rpc.Api.isSimulationRestore(simResult)) {
+      const errorMsg = `Archived state for ${method} is still not restored. Try again.`;
+      onStatus?.({ stage: "error", error: errorMsg });
+      throw new Error(errorMsg);
+    }
   }
 
   onStatus?.({ stage: "assembling" });

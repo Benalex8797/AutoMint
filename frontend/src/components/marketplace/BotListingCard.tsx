@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { motion } from "framer-motion";
-import { Bot, ShoppingCart, X, Zap, Tag, Pencil, RotateCcw } from "lucide-react";
+import { Bot, ShoppingCart, X, Zap, Tag, Pencil, RotateCcw, Handshake } from "lucide-react";
 import clsx from "clsx";
 import { BotTier, BOT_TIER_NAMES, BOT_TIER_COLORS, BOT_TIER_BG_COLORS, TIER_META } from "@/types";
 import type { MarketplaceListing, BotNFT, UserProfile } from "@/types";
@@ -10,6 +10,7 @@ import { fromBaseUnits, formatTimeLeft, isListingExpired } from "@/lib/format";
 import { useTokenDecimals, useTokenSymbol, useReclaimExpired } from "@/hooks/useMarketplace";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import EditPriceModal from "@/components/marketplace/EditPriceModal";
+import MakeOfferModal from "@/components/marketplace/MakeOfferModal";
 
 interface BotListingCardProps {
   listing: MarketplaceListing;
@@ -59,6 +60,7 @@ export default function BotListingCard({
   const tierColor = BOT_TIER_COLORS[tier] ?? "text-muted";
   const tierBg = BOT_TIER_BG_COLORS[tier] ?? "bg-muted/20";
   const tierMeta = TIER_META[tier];
+  const [isMakingOffer, setIsMakingOffer] = useState(false);
 
   // Read the listing's currency contract to format the price with the correct
   // decimals and symbol instead of assuming XLM.
@@ -310,6 +312,11 @@ export default function BotListingCard({
             confirmText="Buy"
             cancelText="Keep Browsing"
           />
+          <MakeOfferModal
+            isOpen={isMakingOffer}
+            onClose={() => setIsMakingOffer(false)}
+            listing={listing}
+          />
           <button
             type="button"
             onClick={() => setIsBuyingConfirmed(true)}
@@ -347,6 +354,18 @@ export default function BotListingCard({
             <ShoppingCart className="h-4 w-4" aria-hidden="true" />
             {expired ? "Expired" : isBuying ? "Buying..." : buyPaused ? "Paused" : "Buy"}
           </button>
+          {!expired && connectedAddress && (
+            <button
+              type="button"
+              onClick={() => setIsMakingOffer(true)}
+              data-testid={`make-offer-btn-${listing.id.toString()}`}
+              aria-label={`Make an offer on ${botLabel}`}
+              className="flex items-center justify-center gap-2 rounded-xl border border-gold/30 bg-transparent px-4 py-2.5 text-sm font-medium text-gold transition-all hover:bg-gold/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+            >
+              <Handshake className="h-4 w-4" aria-hidden="true" />
+              Make offer
+            </button>
+          )}
         </>
       )}
     </motion.div>

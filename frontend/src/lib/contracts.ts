@@ -505,6 +505,30 @@ export function buildDismissOfferArgs(caller: string, offerId: bigint): xdr.ScVa
   return [addressToScVal(caller), u64ToScVal(offerId)];
 }
 
+/** Longest an offer may stay open, matching the contract's MAX_OFFER_DURATION (30 days). */
+export const MAX_OFFER_DURATION_SECS = 2_592_000;
+
+/**
+ * Build the argument list for the marketplace's
+ * `make_offer(buyer, bot_id, amount, currency, expires_at)` (#1408).
+ * `amount` is in base units of `currency`; `expiresAt` is a ledger timestamp in seconds.
+ */
+export function buildMakeOfferArgs(
+  buyer: string,
+  botId: bigint,
+  amount: bigint,
+  currency: string,
+  expiresAt: bigint,
+): xdr.ScVal[] {
+  return [
+    addressToScVal(buyer),
+    u64ToScVal(botId),
+    i128ToScVal(amount),
+    addressToScVal(currency),
+    u64ToScVal(expiresAt),
+  ];
+}
+
 /**
  * Query active offers for a specific bot via `get_offers_for_bot(bot_id: u64)` (#1409).
  */
