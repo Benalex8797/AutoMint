@@ -117,14 +117,14 @@ pub enum TokenError {
     InvalidMintLimit = 17,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct MintLimit {
     pub max_per_window: i128,
     pub window_ledgers: u32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct MintWindow {
     pub window_start_ledger: u32,
@@ -229,6 +229,82 @@ impl AMTToken {
             (amount, expiration_ledger),
         );
         Ok(())
+    }
+
+    /// Atomically increases `spender`'s allowance from `from` by `delta`,
+    /// saturating at `i128::MAX` and emitting a standard `approve` event.
+    pub fn increase_allowance(
+        env: Env,
+        from: Address,
+        spender: Address,
+        delta: i128,
+        expiration_ledger: u32,
+    ) -> Result<i128, TokenError> {
+        Self::require_initialized(&env)?;
+        Self::validate_amount(delta)?;
+        let current_allowance = Self::allowance(env.clone(), from.clone(), spender.clone());
+        let new_amount = current_allowance.saturating_add(delta);
+        let current = env.ledger().sequence();
+        if new_amount > 0 && expiration_ledger < current {
+            return Err(TokenError::InvalidExpiration);
+        }
+        if expiration_ledger > current.saturating_add(MAX_ALLOWANCE_LEDGERS) {
+            return Err(TokenError::InvalidExpiration);
+        }
+        from.require_auth();
+        PausableStore::require_not_paused(&env).map_err(|_| TokenError::Paused)?;
+        let key = DataKey::Allowance(AllowanceKey {
+            from: from.clone(),
+            spender: spender.clone(),
+        });
+        let value = AllowanceValue {
+            amount: new_amount,
+            expiration_ledger,
+        };
+        Self::write_allowance(&env, &key, &value);
+        env.events().publish(
+            (symbol_short!("approve"), from, spender),
+            (new_amount, expiration_ledger),
+        );
+        Ok(new_amount)
+    }
+
+    /// Atomically decreases `spender`'s allowance from `from` by `delta`,
+    /// saturating at `0` and emitting a standard `approve` event.
+    pub fn decrease_allowance(
+        env: Env,
+        from: Address,
+        spender: Address,
+        delta: i128,
+        expiration_ledger: u32,
+    ) -> Result<i128, TokenError> {
+        Self::require_initialized(&env)?;
+        Self::validate_amount(delta)?;
+        let current_allowance = Self::allowance(env.clone(), from.clone(), spender.clone());
+        let new_amount = current_allowance.saturating_sub(delta).max(0);
+        let current = env.ledger().sequence();
+        if new_amount > 0 && expiration_ledger < current {
+            return Err(TokenError::InvalidExpiration);
+        }
+        if expiration_ledger > current.saturating_add(MAX_ALLOWANCE_LEDGERS) {
+            return Err(TokenError::InvalidExpiration);
+        }
+        from.require_auth();
+        PausableStore::require_not_paused(&env).map_err(|_| TokenError::Paused)?;
+        let key = DataKey::Allowance(AllowanceKey {
+            from: from.clone(),
+            spender: spender.clone(),
+        });
+        let value = AllowanceValue {
+            amount: new_amount,
+            expiration_ledger,
+        };
+        Self::write_allowance(&env, &key, &value);
+        env.events().publish(
+            (symbol_short!("approve"), from, spender),
+            (new_amount, expiration_ledger),
+        );
+        Ok(new_amount)
     }
 
     /// Returns the token balance for `id`, defaulting to 0 when no record exists.
@@ -574,6 +650,16 @@ impl AMTToken {
         Ok(())
     }
 
+    /// Returns the configured per-window mint rate cap, if set (#1558).
+    pub fn mint_limit(env: Env) -> Option<MintLimit> {
+        env.storage().instance().get(&DataKey::MintLimit)
+    }
+
+    /// Returns the current mint rate-limit window state, if initialized (#1558).
+    pub fn mint_window(env: Env) -> Option<MintWindow> {
+        env.storage().instance().get(&DataKey::MintWindow)
+    }
+
     /// Proposes `new_admin` as the next administrator. The current admin
     /// remains active until the proposed address calls `accept_admin`.
     pub fn set_admin(env: Env, new_admin: Address) -> Result<(), TokenError> {
@@ -686,6 +772,13 @@ impl AMTToken {
     /// Returns the max supply cap, if set (#339)
     pub fn max_supply(env: Env) -> Option<i128> {
         env.storage().persistent().get(&DataKey::MaxSupply)
+    }
+
+    /// Returns the remaining mintable supply (`max_supply - total_supply`),
+    /// or `None` when no supply cap is configured.
+    pub fn remaining_supply(env: Env) -> Option<i128> {
+        let cap = Self::max_supply(env.clone())?;
+        Some(cap.saturating_sub(Self::total_supply(env)))
     }
 
     /// Admin-only: set the maximum supply cap. Fails if cap is below current supply (#339)
@@ -3246,5 +3339,104 @@ mod auth_tests {
 
         ctx.env.mock_auths(&[]);
         assert!(ctx.client.try_set_metadata(&name, &symbol).is_err());
+    }
+
+    #[test]
+    fn test_increase_and_decrease_allowance_saturate_and_emit_approve() {
+        use soroban_sdk::testutils::Events;
+        let ctx = setup();
+        ctx.env.mock_all_auths();
+        let owner = Address::generate(&ctx.env);
+        let spender = Address::generate(&ctx.env);
+        let exp = ctx.env.ledger().sequence() + 100;
+
+        assert_eq!(
+            ctx.client.increase_allowance(&owner, &spender, &500, &exp),
+            500
+        );
+        assert_eq!(ctx.client.allowance(&owner, &spender), 500);
+
+        assert_eq!(
+            ctx.client
+                .increase_allowance(&owner, &spender, &i128::MAX, &exp),
+            i128::MAX
+        );
+        assert_eq!(ctx.client.allowance(&owner, &spender), i128::MAX);
+
+        assert_eq!(
+            ctx.client
+                .decrease_allowance(&owner, &spender, &i128::MAX, &exp),
+            0
+        );
+        assert_eq!(ctx.client.allowance(&owner, &spender), 0);
+
+        // Saturates at 0 without underflow.
+        assert_eq!(
+            ctx.client.decrease_allowance(&owner, &spender, &100, &exp),
+            0
+        );
+        assert_eq!(ctx.client.allowance(&owner, &spender), 0);
+
+        let events = ctx.env.events().all();
+        assert!(!events.is_empty());
+    }
+
+    #[test]
+    fn test_remaining_supply_reflects_cap_and_minted_amount() {
+        let ctx = setup();
+        let recipient = Address::generate(&ctx.env);
+
+        assert_eq!(ctx.client.remaining_supply(), None);
+
+        ctx.client.set_max_supply(&Some(1_000));
+        assert_eq!(ctx.client.max_supply(), Some(1_000));
+        assert_eq!(ctx.client.total_supply(), 0);
+        assert_eq!(ctx.client.remaining_supply(), Some(1_000));
+
+        ctx.client.mint(&recipient, &350);
+        assert_eq!(ctx.client.total_supply(), 350);
+        assert_eq!(ctx.client.remaining_supply(), Some(650));
+    }
+
+    #[test]
+    fn test_mint_rate_cap_enforced_per_ledger_window_and_resets() {
+        use soroban_sdk::testutils::Ledger;
+        let ctx = setup();
+        ctx.env.mock_all_auths();
+        let recipient = Address::generate(&ctx.env);
+
+        assert_eq!(ctx.client.mint_limit(), None);
+
+        ctx.client.set_mint_limit(&500, &10);
+        assert_eq!(
+            ctx.client.mint_limit(),
+            Some(MintLimit {
+                max_per_window: 500,
+                window_ledgers: 10,
+            })
+        );
+
+        ctx.client.mint(&recipient, &300);
+        ctx.client.mint(&recipient, &200);
+        assert_eq!(
+            ctx.client.mint_window().map(|w| w.minted_in_window),
+            Some(500)
+        );
+
+        // Exceeding the per-window cap within the same ledger window fails.
+        assert_eq!(
+            ctx.client.try_mint(&recipient, &1),
+            Err(Ok(TokenError::MintLimitExceeded))
+        );
+
+        // Advancing past the ledger window resets the counter and allows minting again.
+        let next_ledger = ctx.env.ledger().sequence() + 10;
+        ctx.env.ledger().set_sequence_number(next_ledger);
+        ctx.client.mint(&recipient, &250);
+        assert_eq!(ctx.client.total_supply(), 750);
+        assert_eq!(
+            ctx.client.mint_window().map(|w| w.minted_in_window),
+            Some(250)
+        );
     }
 }
