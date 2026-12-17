@@ -116,6 +116,8 @@ pub enum DataKey {
     Bot(u64),
     UserBots(Address),
     Admin,
+    /// Administrator nominated by `propose_admin`.
+    PendingAdmin,
     Initialized,
     Registry,
     TierSupply(BotTier),
@@ -185,6 +187,8 @@ pub enum BotNFTError {
     InvalidRate = 20,
     /// Re-pointing an initialized registry or accrual address needs an open migration (#1423).
     MigrationRequired = 21,
+    /// No administrator transfer is waiting to be accepted.
+    NoPendingAdmin = 22,
 }
 
 const LEDGER_BUMP: u32 = 120960;
@@ -1467,6 +1471,38 @@ impl BotNFTContract {
             .instance()
             .get(&DataKey::Admin)
             .ok_or(BotNFTError::NotInitialized)
+    }
+
+    /// Proposes a new bot-NFT administrator. The current administrator remains
+    /// active until the nominee calls [`Self::accept_admin`].
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), BotNFTError> {
+        let current: Address = env.storage().instance().get(&DataKey::Admin)
+            .ok_or(BotNFTError::NotInitialized)?;
+        current.require_auth();
+        if current == new_admin {
+            return Err(BotNFTError::Unauthorized);
+        }
+        env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
+        env.storage().instance().extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+        env.events().publish((symbol_short!("admin_prop"), current), new_admin);
+        Ok(())
+    }
+
+    /// Accepts the pending administrator nomination.
+    pub fn accept_admin(env: Env) -> Result<(), BotNFTError> {
+        let pending: Address = env.storage().instance().get(&DataKey::PendingAdmin)
+            .ok_or(BotNFTError::NoPendingAdmin)?;
+        pending.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &pending);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.storage().instance().extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+        env.events().publish((symbol_short!("admin_upd"),), pending);
+        Ok(())
+    }
+
+    /// Returns the nominated administrator, when a transfer is pending.
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
     }
 
     fn add_bot_to_tier_index(env: &Env, tier: BotTier, bot_id: u64) {
