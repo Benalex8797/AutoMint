@@ -1090,6 +1090,10 @@ impl AccrualContract {
             .ok_or(AccrualError::NotStarted)?;
 
         let current_ts = env.ledger().timestamp();
+        // #1584: period bounds for this claim, so an indexer can reconstruct
+        // the earnings window without re-deriving it from prior events.
+        let period_start = accrual.last_claim_ts;
+        let period_end = current_ts;
         let (earned, leftover) = calculate_accrued_points(&env, &accrual, current_ts)?;
         // #1574: referral bonus points this user earned as a referrer are
         // settled alongside their own accrual.
@@ -1181,7 +1185,7 @@ impl AccrualContract {
 
         env.events().publish(
             (symbol_short!("claim"), user),
-            (pending, remaining_carry, updated_lifetime),
+            (pending, remaining_carry, updated_lifetime, period_start, period_end),
         );
 
         // Release the guard on the success path; a failed invocation rolls

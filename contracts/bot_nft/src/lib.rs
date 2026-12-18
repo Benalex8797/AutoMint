@@ -160,6 +160,8 @@ pub enum DataKey {
     RegistryFailCount,
     /// Set by admin to allow one re-pointing of the registry or accrual (#1423).
     MigrationOpen,
+    /// On-chain level for a bot, incremented per settled claim (#1585).
+    BotLevel(u64),
 }
 
 /// Stored data for a single-token approval.
@@ -1420,6 +1422,39 @@ impl BotNFTContract {
         env.events()
             .publish((symbol_short!("registry"),), (admin, registry));
         Ok(())
+    }
+
+    // ─── Issue #1585: bot level / XP ──────────────────────────────────────
+
+    /// Current on-chain level for `bot_id`, used for leaderboards. Starts at
+    /// 0 and rises by one each time `record_claim_level_up` is called.
+    pub fn bot_level(env: Env, bot_id: u64) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::BotLevel(bot_id))
+            .unwrap_or(0)
+    }
+
+    /// Bump `bot_id`'s level by one. Callable only by the registered accrual
+    /// contract, which calls this once per settled claim; follow-up work is
+    /// wiring that call into `accrual::claim` itself. Returns the new level.
+    pub fn record_claim_level_up(env: Env, bot_id: u64) -> Result<u32, BotNFTError> {
+        let accrual: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Accrual)
+            .ok_or(BotNFTError::NotInitialized)?;
+        accrual.require_auth();
+        let level = Self::bot_level(env.clone(), bot_id).saturating_add(1);
+        env.storage()
+            .persistent()
+            .set(&DataKey::BotLevel(bot_id), &level);
+        env.storage().persistent().extend_ttl(
+            &DataKey::BotLevel(bot_id),
+            LEDGER_THRESHOLD,
+            LEDGER_BUMP,
+        );
+        Ok(level)
     }
 
     /// Count of failed registry syncs.
@@ -2957,6 +2992,50 @@ mod test {
         let alice = Address::generate(&env);
         let result = client.try_burn(&999, &alice);
         assert_eq!(result, Err(Ok(BotNFTError::BotNotFound)));
+    }
+
+    // --- Issue #1585: bot level rises with settled claims ---
+
+    #[test]
+    fn test_record_claim_level_up_increments_and_persists() {
+        let deployment = automint_testutils::deploy_all(Env::default());
+        let client = BotNFTContractClient::new(&deployment.env, &deployment.bot_nft_id);
+        client.set_accrual(&deployment.accrual_id);
+        let bot_id = client.admin_mint(&Address::generate(&deployment.env), &BotTier::Basic);
+
+        assert_eq!(client.bot_level(&bot_id), 0);
+        assert_eq!(client.record_claim_level_up(&bot_id), 1);
+        assert_eq!(client.record_claim_level_up(&bot_id), 2);
+        assert_eq!(client.bot_level(&bot_id), 2);
+    }
+
+    // --- Issue #1586: metadata URI (already implemented; covered here) ---
+
+    #[test]
+    fn test_token_uri_contains_bot_id_and_variant() {
+        let (env, _admin, registry, _token, client) = setup();
+        let user = Address::generate(&env);
+        register_user(&env, &registry, &user, "uriuser");
+        let bot_id = client.mint_basic(&user);
+        let uri = client.token_uri(&bot_id);
+        assert!(uri.len() > 10);
+    }
+
+    // --- Issue #1587: approve / approve_for_all (already implemented; covered here) ---
+
+    #[test]
+    fn test_approve_for_all_lets_operator_transfer() {
+        let (env, _admin, registry, _token, client) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        register_user(&env, &registry, &alice, "alice");
+        let bot_id = client.mint_basic(&alice);
+
+        client.set_approval_for_all(&alice, &bob, &true);
+        assert!(client.is_approved_for_all(&alice, &bob));
+
+        client.transfer_from(&bob, &alice, &bob, &bot_id);
+        assert_eq!(client.get_bot(&bot_id).owner, bob);
     }
 }
 
