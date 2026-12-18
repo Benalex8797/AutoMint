@@ -1593,6 +1593,20 @@ impl MarketplaceContract {
         Self::live_tier_stats(&env, tier)
     }
 
+    /// Lowest active listing price for `tier` (`0` when nothing is listed).
+    pub fn floor_price(env: Env, tier: BotTier) -> i128 {
+        Self::live_tier_stats(&env, tier).floor_price
+    }
+
+    /// Lowest active listing price for every tier, in tier order (Basic .. Diamond).
+    pub fn floor_prices(env: Env) -> Vec<i128> {
+        let mut result: Vec<i128> = Vec::new(&env);
+        for tier in ALL_TIERS {
+            result.push_back(Self::live_tier_stats(&env, tier).floor_price);
+        }
+        result
+    }
+
     /// Sales statistics for every tier, in tier order (Basic .. Diamond).
     pub fn market_stats(env: Env) -> Vec<TierStats> {
         let mut result: Vec<TierStats> = Vec::new(&env);
