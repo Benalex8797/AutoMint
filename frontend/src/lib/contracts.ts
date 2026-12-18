@@ -699,6 +699,31 @@ async function getRegistryRank(userAddress: string, sourceAddress: string): Prom
 }
 
 /**
+ * Ask the registry where a user stands on one season's board (#1452).
+ * `null` when unranked for that season or when the registry predates
+ * `get_season_rank`.
+ */
+export async function getSeasonRank(
+  season: number,
+  userAddress: string,
+  sourceAddress?: string,
+): Promise<number | null> {
+  try {
+    const raw = await simulateContractCall<number | bigint>(
+      CONTRACT_ADDRESSES.registry,
+      "get_season_rank",
+      [nativeToScVal(season, { type: "u32" }), nativeToScVal(userAddress, { type: "address" })],
+      sourceAddress ?? userAddress,
+    );
+    const rank = Number(raw);
+    return Number.isInteger(rank) && rank > 0 && rank < UNRANKED_SENTINEL ? rank : null;
+  } catch (error) {
+    if (/get_season_rank/i.test(error instanceof Error ? error.message : String(error))) return null;
+    throw error;
+  }
+}
+
+/**
  * Resolve the connected user's own leaderboard standing.
  *
  * Returns `null` when there is nothing to show — an unregistered address

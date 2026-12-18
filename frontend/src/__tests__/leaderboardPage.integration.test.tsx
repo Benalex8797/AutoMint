@@ -37,6 +37,7 @@ jest.mock("@/hooks/useLeaderboard", () => ({
   },
   useRank: () => ({ data: null }),
   useSeason: () => ({ data: mockState.season }),
+  useSeasonRank: () => ({ data: null }),
 }));
 
 jest.mock("@/hooks/useProfiles", () => ({
