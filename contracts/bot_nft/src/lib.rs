@@ -98,6 +98,13 @@ pub struct BotNFT {
 
 #[derive(Clone)]
 #[contracttype]
+pub struct PendingTierRate {
+    pub rate: u64,
+    pub execute_after: u64,
+}
+
+#[derive(Clone)]
+#[contracttype]
 pub struct StoredBotNFT {
     pub id: u64,
     pub tier: BotTier,
@@ -122,6 +129,7 @@ pub enum DataKey {
     Registry,
     TierSupply(BotTier),
     TierRate(BotTier),
+    PendingTierRate(BotTier),
     /// Optional per-tier mint cap (#385). Stored as u64; absent or 0 means uncapped.
     TierCap(BotTier),
     Marketplace,
@@ -189,7 +197,12 @@ pub enum BotNFTError {
     MigrationRequired = 21,
     /// No administrator transfer is waiting to be accepted.
     NoPendingAdmin = 22,
+    NoPendingTierRate = 23,
+    TimelockNotElapsed = 24,
+    AccrualSyncFailed = 25,
 }
+
+const RATE_CHANGE_TIMELOCK_SECONDS: u64 = 48 * 60 * 60;
 
 const LEDGER_BUMP: u32 = automint_common::LEDGER_BUMP;
 const LEDGER_THRESHOLD: u32 = automint_common::LEDGER_THRESHOLD;
@@ -337,55 +350,86 @@ impl BotNFTContract {
         Ok(())
     }
 
-    /// Admin-only: change the base accrual rate for one tier. The new rate
-    /// must be non-zero and within [current/2, current*2], so a typo cannot
-    /// silently reprice every bot of that tier. Emits `rate_set` with the
-    /// old and new rates. Existing accrual records are refreshed lazily:
-    /// after observing this event, a keeper should call sync_rate for each
-    /// holder with bots in the changed tier. The accrual contract settles
-    /// elapsed time at the old rate before applying the new one.
-    ///
-    /// Auth: admin only.
-    ///
-    /// Errors: `NotInitialized`, `InvalidRate` when `rate` is zero or the
-    /// change is outside the 2x band.
+    /// Schedule a tier-rate change. It becomes executable after a 48-hour timelock.
     pub fn set_tier_rate(env: Env, tier: BotTier, rate: u64) -> Result<(), BotNFTError> {
-        let admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
+        let admin: Address = env.storage().instance().get(&DataKey::Admin)
             .ok_or(BotNFTError::NotInitialized)?;
         admin.require_auth();
-
-        if rate == 0 {
-            return Err(BotNFTError::InvalidRate);
-        }
-
+        if rate == 0 { return Err(BotNFTError::InvalidRate); }
         let old_rate = Self::get_tier_rate_internal(&env, tier);
-
         let max_allowed = old_rate.saturating_mul(2);
         let min_allowed = old_rate / 2;
         if rate > max_allowed || (min_allowed > 0 && rate < min_allowed) {
             return Err(BotNFTError::InvalidRate);
         }
+        let execute_after = env.ledger().timestamp().saturating_add(RATE_CHANGE_TIMELOCK_SECONDS);
+        env.storage().instance().set(&DataKey::PendingTierRate(tier), &PendingTierRate { rate, execute_after });
+        env.storage().instance().extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+        env.events().publish((symbol_short!("rate_prop"), tier), (old_rate, rate, execute_after));
+        Ok(())
+    }
 
-        env.storage()
-            .instance()
-            .set(&DataKey::TierRate(tier), &rate);
-        env.storage()
-            .instance()
-            .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+    /// Execute after settling every affected holder at the old rate.
+    pub fn execute_tier_rate(env: Env, tier: BotTier) -> Result<(), BotNFTError> {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin)
+            .ok_or(BotNFTError::NotInitialized)?;
+        admin.require_auth();
+        let pending: PendingTierRate = env.storage().instance()
+            .get(&DataKey::PendingTierRate(tier)).ok_or(BotNFTError::NoPendingTierRate)?;
+        if env.ledger().timestamp() < pending.execute_after {
+            return Err(BotNFTError::TimelockNotElapsed);
+        }
+        let bot_ids = env.storage().persistent()
+            .get::<_, Vec<u64>>(&DataKey::TierIndex(tier)).unwrap_or_else(|| Vec::new(&env));
+        let mut holders: Vec<Address> = Vec::new(&env);
+        for bot_id in bot_ids.iter() {
+            if let Ok(bot) = Self::get_bot(env.clone(), bot_id) {
+                let mut seen = false;
+                for holder in holders.iter() {
+                    if holder == bot.owner { seen = true; break; }
+                }
+                if !seen { holders.push_back(bot.owner); }
+            }
+        }
+        for holder in holders.iter() { Self::sync_accrual_rate(&env, &holder)?; }
+        let old_rate = Self::get_tier_rate_internal(&env, tier);
+        env.storage().instance().set(&DataKey::TierRate(tier), &pending.rate);
+        env.storage().instance().remove(&DataKey::PendingTierRate(tier));
+        for holder in holders.iter() { Self::sync_accrual_rate(&env, &holder)?; }
+        env.storage().instance().extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+        env.events().publish((symbol_short!("rate_set"), tier), (old_rate, pending.rate));
+        Ok(())
+    }
 
-        env.events()
-            .publish((symbol_short!("rate_set"), tier), (old_rate, rate));
+    pub fn cancel_tier_rate_update(env: Env, tier: BotTier) -> Result<(), BotNFTError> {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin)
+            .ok_or(BotNFTError::NotInitialized)?;
+        admin.require_auth();
+        if !env.storage().instance().has(&DataKey::PendingTierRate(tier)) {
+            return Err(BotNFTError::NoPendingTierRate);
+        }
+        env.storage().instance().remove(&DataKey::PendingTierRate(tier));
+        env.events().publish((symbol_short!("rate_cxl"), tier), true);
+        Ok(())
+    }
+
+    fn sync_accrual_rate(env: &Env, user: &Address) -> Result<(), BotNFTError> {
+        let Some(accrual) = env.storage().instance().get::<_, Address>(&DataKey::Accrual) else {
+            return Ok(());
+        };
+        let mut args = Vec::new(env);
+        args.push_back(user.clone().into_val(env));
+        let result = env.try_invoke_contract::<soroban_sdk::Val, soroban_sdk::Error>(
+            &accrual, &soroban_sdk::Symbol::new(env, "sync_rate"), args,
+        );
+        if result.is_err() || matches!(&result, Ok(Err(_))) {
+            return Err(BotNFTError::AccrualSyncFailed);
+        }
         Ok(())
     }
 
     fn get_tier_rate_internal(env: &Env, tier: BotTier) -> u64 {
-        env.storage()
-            .instance()
-            .get(&DataKey::TierRate(tier))
-            .unwrap_or_else(|| tier.rate())
+        env.storage().instance().get(&DataKey::TierRate(tier)).unwrap_or_else(|| tier.rate())
     }
 
     // ── Per-tier mint cap (#385) ───────────────────────────────────────────
@@ -2922,9 +2966,12 @@ mod auth_tests {
         let rate1 = client.get_user_total_rate(&alice);
         assert_eq!(rate1, 1 + (1 * bonus / 10000));
 
-        // Change Basic tier rate from 1 to 2
+        // The proposed rate remains inactive until the timelock expires.
         client.set_tier_rate(&BotTier::Basic, &2_u64);
-
+        assert_eq!(client.get_user_total_rate(&alice), rate1);
+        assert_eq!(client.try_execute_tier_rate(&BotTier::Basic), Err(Ok(BotNFTError::TimelockNotElapsed)));
+        env.ledger().with_mut(|ledger| ledger.timestamp += RATE_CHANGE_TIMELOCK_SECONDS);
+        client.execute_tier_rate(&BotTier::Basic);
         let rate2 = client.get_user_total_rate(&alice);
         assert_eq!(rate2, 2 + (2 * bonus / 10000));
     }
