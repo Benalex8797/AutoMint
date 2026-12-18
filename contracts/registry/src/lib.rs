@@ -31,7 +31,7 @@
 //! | `adm_acpt` | *(none)* | `(old_admin: Address, new_admin: Address)` | `accept_admin()` |
 //! | `adm_cncl` | *(none)* | `(admin: Address, cancelled: Address)` | `cancel_admin_transfer()` |
 //! | `referral` | `[referrer: Address]` | `user: Address` | `register_with_referrer()` (alongside `register`) |
-//! | `freeze` | `[user: Address]` | `true` | `freeze_user()` |
+//! | `freeze` | `[user: Address]` | `(reason: u32, ledger: u32)` | `freeze_user()` |
 //! | `unfreeze` | `[user: Address]` | `false` | `unfreeze_user()` |
 //! | `rename` | `[user: Address]` | `(old_username: String, new_username: String)` | `change_username()` |
 //! | `setpts` | `[user: Address]` | `points: u64` | `set_points()` |
@@ -100,6 +100,7 @@ pub enum DataKey {
     /// user registered without a referrer.
     Referrer(Address),
     /// Set by the admin to block a user's self-service profile writes (#1571).
+    /// Holds a [`FreezeInfo`] with the reason code and ledger (#1564).
     Frozen(Address),
 }
 
@@ -133,6 +134,18 @@ pub struct UserProfile {
     pub claimed_amt: i128,
     pub registered_at: u64,
     pub bot_count: u32,
+}
+
+/// Why and when a user was frozen (#1564). Stored under
+/// [`DataKey::Frozen`] and returned by [`RegistryContract::get_freeze_info`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct FreezeInfo {
+    /// Admin-defined reason code (for example 1 = abuse, 2 = compliance
+    /// hold). The registry does not interpret it.
+    pub reason: u32,
+    /// Ledger sequence at which the freeze was applied.
+    pub frozen_at_ledger: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -384,12 +397,15 @@ impl RegistryContract {
         Self::total_users(env)
     }
 
-    /// Admin-only: freeze `user` (#1571). A frozen user cannot rename or
-    /// unregister until [`Self::unfreeze_user`] is called. Emits `freeze`
-    /// (topics `[user]`, data `true`).
+    /// Admin-only: freeze `user` with an admin-defined `reason` code (#1571,
+    /// #1564). A frozen user cannot rename or unregister until
+    /// [`Self::unfreeze_user`] is called. The reason and the current ledger
+    /// are stored and readable through [`Self::get_freeze_info`]; freezing an
+    /// already-frozen user replaces them. Emits `freeze` (topics `[user]`,
+    /// data `(reason, ledger)`).
     ///
     /// Errors: `NotInitialized`, `NotRegistered`.
-    pub fn freeze_user(env: Env, user: Address) -> Result<(), RegistryError> {
+    pub fn freeze_user(env: Env, user: Address, reason: u32) -> Result<(), RegistryError> {
         Self::require_admin(&env)?;
         if !env
             .storage()
@@ -398,12 +414,19 @@ impl RegistryContract {
         {
             return Err(RegistryError::NotRegistered);
         }
+        let info = FreezeInfo {
+            reason,
+            frozen_at_ledger: env.ledger().sequence(),
+        };
         let key = DataKey::Frozen(user.clone());
-        env.storage().persistent().set(&key, &true);
+        env.storage().persistent().set(&key, &info);
         env.storage()
             .persistent()
             .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
-        env.events().publish((symbol_short!("freeze"), user), true);
+        env.events().publish(
+            (symbol_short!("freeze"), user),
+            (info.reason, info.frozen_at_ledger),
+        );
         Ok(())
     }
 
@@ -425,6 +448,12 @@ impl RegistryContract {
     pub fn is_frozen(env: Env, user: Address) -> bool {
         Self::frozen(&env, &user)
     }
+
+    /// The reason code and ledger of `user`'s current freeze, or `None` when
+    /// the user is not frozen (#1564). Read-only.
+    pub fn get_freeze_info(env: Env, user: Address) -> Option<FreezeInfo> {
+        env.storage().persistent().get(&DataKey::Frozen(user))
+    }
 }
 
 impl RegistryContract {
@@ -441,8 +470,7 @@ impl RegistryContract {
     fn frozen(env: &Env, user: &Address) -> bool {
         env.storage()
             .persistent()
-            .get::<_, bool>(&DataKey::Frozen(user.clone()))
-            .unwrap_or(false)
+            .has(&DataKey::Frozen(user.clone()))
     }
 
     fn register_inner(
@@ -3534,6 +3562,40 @@ mod test {
             client.try_register(&bob, &String::from_str(&env, "alice")),
             Err(Ok(RegistryError::UsernameTaken))
         );
+    }
+
+    // #1564: freezing stores a reason code and ledger, readable until unfreeze.
+    #[test]
+    fn test_freeze_user_stores_reason_and_ledger() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register_contract(None, RegistryContract);
+        let client = RegistryContractClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let user = Address::generate(&env);
+        client.register(&user, &String::from_str(&env, "frosty"));
+
+        assert_eq!(client.get_freeze_info(&user), None);
+        env.ledger().with_mut(|l| l.sequence_number = 4242);
+        client.freeze_user(&user, &7_u32);
+
+        assert!(client.is_frozen(&user));
+        assert_eq!(
+            client.get_freeze_info(&user),
+            Some(FreezeInfo {
+                reason: 7,
+                frozen_at_ledger: 4242,
+            })
+        );
+        assert_eq!(
+            client.try_change_username(&user, &String::from_str(&env, "melted")),
+            Err(Ok(RegistryError::UserFrozen))
+        );
+
+        client.unfreeze_user(&user);
+        assert!(!client.is_frozen(&user));
+        assert_eq!(client.get_freeze_info(&user), None);
     }
 }
 

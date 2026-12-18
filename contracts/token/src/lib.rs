@@ -52,7 +52,7 @@
 use automint_common::{PausableStore, LEDGER_BUMP, LEDGER_THRESHOLD};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, token::TokenInterface,
-    unwrap::UnwrapOptimized, Address, BytesN, Env, String,
+    panic_with_error, Address, BytesN, Env, String,
 };
 
 #[derive(Clone)]
@@ -364,31 +364,24 @@ impl AMTToken {
 
         let mut total = 0_i128;
         let mut credits: soroban_sdk::Vec<(Address, i128)> = soroban_sdk::Vec::new(&env);
-        for index in 0..recipients.len() {
-            let recipient = recipients.get(index).unwrap();
-            let amount = amounts.get(index).unwrap();
+        for (recipient, amount) in recipients.iter().zip(amounts.iter()) {
             if amount < 0 {
                 return Err(TokenError::NegativeAmount);
             }
             total = total.checked_add(amount).ok_or(TokenError::Overflow)?;
 
-            let mut found = false;
-            for credit_index in 0..credits.len() {
-                let (address, credit) = credits.get(credit_index).unwrap();
+            // #1563: merge duplicate recipients without indexed `unwrap()`s.
+            let mut merged: Option<(u32, i128)> = None;
+            for (credit_index, (address, credit)) in credits.iter().enumerate() {
                 if address == recipient {
-                    credits.set(
-                        credit_index,
-                        (
-                            address,
-                            credit.checked_add(amount).ok_or(TokenError::Overflow)?,
-                        ),
-                    );
-                    found = true;
+                    let next = credit.checked_add(amount).ok_or(TokenError::Overflow)?;
+                    merged = Some((credit_index as u32, next));
                     break;
                 }
             }
-            if !found {
-                credits.push_back((recipient, amount));
+            match merged {
+                Some((credit_index, next)) => credits.set(credit_index, (recipient, next)),
+                None => credits.push_back((recipient, amount)),
             }
         }
 
@@ -403,8 +396,7 @@ impl AMTToken {
             .checked_sub(total)
             .ok_or(TokenError::Overflow)?;
 
-        for index in 0..credits.len() {
-            let (recipient, amount) = credits.get(index).unwrap();
+        for (recipient, amount) in credits.iter() {
             let starting_balance = if recipient == from {
                 debited_source
             } else {
@@ -425,8 +417,7 @@ impl AMTToken {
                 LEDGER_BUMP,
             );
         }
-        for index in 0..credits.len() {
-            let (recipient, amount) = credits.get(index).unwrap();
+        for (recipient, amount) in credits.iter() {
             if amount == 0 {
                 continue;
             }
@@ -452,15 +443,9 @@ impl AMTToken {
                 .instance()
                 .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
         }
-        for index in 0..recipients.len() {
-            env.events().publish(
-                (
-                    symbol_short!("transfer"),
-                    from.clone(),
-                    recipients.get(index).unwrap(),
-                ),
-                amounts.get(index).unwrap(),
-            );
+        for (recipient, amount) in recipients.iter().zip(amounts.iter()) {
+            env.events()
+                .publish((symbol_short!("transfer"), from.clone(), recipient), amount);
         }
         Ok(())
     }
@@ -1098,13 +1083,16 @@ impl AMTToken {
     }
 }
 
+/// SEP-41 adapter. The trait's signatures cannot return `Result`, so a
+/// failure is raised with `panic_with_error!` carrying the typed
+/// [`TokenError`] code instead of an opaque `unwrap` panic (#1563).
 impl TokenInterface for AMTToken {
     fn allowance(env: Env, from: Address, spender: Address) -> i128 {
         AMTToken::allowance(env, from, spender)
     }
 
     fn approve(env: Env, from: Address, spender: Address, amount: i128, expiration_ledger: u32) {
-        AMTToken::approve(env, from, spender, amount, expiration_ledger).unwrap_optimized();
+        AMTToken::approve(env.clone(), from, spender, amount, expiration_ledger).unwrap_or_else(|e| panic_with_error!(&env, e));
     }
 
     fn balance(env: Env, id: Address) -> i128 {
@@ -1112,31 +1100,31 @@ impl TokenInterface for AMTToken {
     }
 
     fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        AMTToken::transfer(env, from, to, amount).unwrap_optimized();
+        AMTToken::transfer(env.clone(), from, to, amount).unwrap_or_else(|e| panic_with_error!(&env, e));
     }
 
     fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128) {
-        AMTToken::transfer_from(env, spender, from, to, amount).unwrap_optimized();
+        AMTToken::transfer_from(env.clone(), spender, from, to, amount).unwrap_or_else(|e| panic_with_error!(&env, e));
     }
 
     fn burn(env: Env, from: Address, amount: i128) {
-        AMTToken::burn(env, from, amount).unwrap_optimized();
+        AMTToken::burn(env.clone(), from, amount).unwrap_or_else(|e| panic_with_error!(&env, e));
     }
 
     fn burn_from(env: Env, spender: Address, from: Address, amount: i128) {
-        AMTToken::burn_from(env, spender, from, amount).unwrap_optimized();
+        AMTToken::burn_from(env.clone(), spender, from, amount).unwrap_or_else(|e| panic_with_error!(&env, e));
     }
 
     fn decimals(env: Env) -> u32 {
-        AMTToken::decimals(env).unwrap_optimized()
+        AMTToken::decimals(env.clone()).unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
     fn name(env: Env) -> String {
-        AMTToken::name(env).unwrap_optimized()
+        AMTToken::name(env.clone()).unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
     fn symbol(env: Env) -> String {
-        AMTToken::symbol(env).unwrap_optimized()
+        AMTToken::symbol(env.clone()).unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 }
 
@@ -3009,6 +2997,65 @@ mod test {
             prop_assert_eq!(client.balance(&bob), bob_before);
         }
     }
+
+    // #1561: the sum of every holder's balance must equal `total_supply`
+    // after any random sequence of balance-changing operations, including
+    // allowance-based and batched paths. Failed operations (insufficient
+    // balance/allowance) must leave the invariant intact too.
+    proptest! {
+        #[test]
+        fn prop_balance_sum_equals_total_supply_across_all_ops(
+            actions in prop::collection::vec(
+                (0_u8..6, 0_usize..4, 0_usize..4, 0_i128..500),
+                0..60,
+            )
+        ) {
+            let (env, _admin, client) = setup();
+            let users: std::vec::Vec<Address> =
+                (0..4).map(|_| Address::generate(&env)).collect();
+            let spender = Address::generate(&env);
+            let expiry = env.ledger().sequence() + 10_000;
+
+            for (operation, a, b, amount) in actions {
+                let (from, to) = (&users[a], &users[b]);
+                match operation {
+                    0 => {
+                        let _ = client.try_mint(from, &amount);
+                    }
+                    1 => {
+                        let _ = client.try_transfer(from, to, &amount);
+                    }
+                    2 => {
+                        let _ = client.try_burn(from, &amount);
+                    }
+                    3 => {
+                        let _ = client.try_approve(from, &spender, &amount, &expiry);
+                        let _ = client.try_transfer_from(&spender, from, to, &amount);
+                    }
+                    4 => {
+                        let _ = client.try_approve(from, &spender, &amount, &expiry);
+                        let _ = client.try_burn_from(&spender, from, &amount);
+                    }
+                    _ => {
+                        let half = amount / 2;
+                        let recipients = soroban_sdk::vec![
+                            &env,
+                            to.clone(),
+                            users[(b + 1) % users.len()].clone(),
+                            from.clone(),
+                        ];
+                        let amounts = soroban_sdk::vec![&env, half, amount - half, 0_i128];
+                        let _ = client.try_transfer_batch(from, &recipients, &amounts);
+                    }
+                }
+
+                let sum: i128 = users.iter().map(|user| client.balance(user)).sum::<i128>()
+                    + client.balance(&spender);
+                prop_assert_eq!(sum, client.total_supply());
+                prop_assert!(client.total_supply() >= 0);
+            }
+        }
+    }
 }
 
 // ── Issue #543: explicit authorization tests ──────────────────────────────
@@ -3501,5 +3548,241 @@ mod auth_tests {
             ctx.client.mint_window().map(|w| w.minted_in_window),
             Some(250)
         );
+    }
+
+    // ── #1562: every state-changing function rejects a call without the
+    // correct `require_auth`. ──────────────────────────────────────────
+
+    fn wrong_signer(ctx: &Ctx, signer: &Address, fn_name: &'static str, args: soroban_sdk::Vec<soroban_sdk::Val>) {
+        ctx.env.mock_auths(&[MockAuth {
+            address: signer,
+            invoke: &MockAuthInvoke {
+                contract: &ctx.id,
+                fn_name,
+                args,
+                sub_invokes: &[],
+            },
+        }]);
+    }
+
+    #[test]
+    fn test_transfer_batch_fails_without_from_auth() {
+        let ctx = setup();
+        let alice = Address::generate(&ctx.env);
+        let bob = Address::generate(&ctx.env);
+        ctx.env.mock_all_auths();
+        ctx.client.mint(&alice, &1000_i128);
+
+        ctx.env.mock_auths(&[]);
+        let recipients = soroban_sdk::vec![&ctx.env, bob.clone()];
+        let amounts = soroban_sdk::vec![&ctx.env, 100_i128];
+        assert!(ctx
+            .client
+            .try_transfer_batch(&alice, &recipients, &amounts)
+            .is_err());
+        assert_eq!(ctx.client.balance(&alice), 1000);
+        assert_eq!(ctx.client.balance(&bob), 0);
+    }
+
+    #[test]
+    fn test_transfer_fails_when_signed_by_recipient() {
+        let ctx = setup();
+        let alice = Address::generate(&ctx.env);
+        let bob = Address::generate(&ctx.env);
+        ctx.env.mock_all_auths();
+        ctx.client.mint(&alice, &1000_i128);
+
+        wrong_signer(
+            &ctx,
+            &bob,
+            "transfer",
+            (alice.clone(), bob.clone(), 100_i128).into_val(&ctx.env),
+        );
+        assert!(ctx.client.try_transfer(&alice, &bob, &100_i128).is_err());
+        assert_eq!(ctx.client.balance(&alice), 1000);
+    }
+
+    #[test]
+    fn test_burn_from_fails_without_spender_auth() {
+        let ctx = setup();
+        let alice = Address::generate(&ctx.env);
+        let spender = Address::generate(&ctx.env);
+        ctx.env.mock_all_auths();
+        ctx.client.mint(&alice, &1000_i128);
+        ctx.client.approve(&alice, &spender, &500_i128, &1000_u32);
+
+        ctx.env.mock_auths(&[]);
+        assert!(ctx.client.try_burn_from(&spender, &alice, &100_i128).is_err());
+        assert_eq!(ctx.client.balance(&alice), 1000);
+        assert_eq!(ctx.client.total_supply(), 1000);
+    }
+
+    #[test]
+    fn test_increase_allowance_fails_without_from_auth() {
+        let ctx = setup();
+        let alice = Address::generate(&ctx.env);
+        let spender = Address::generate(&ctx.env);
+
+        ctx.env.mock_auths(&[]);
+        assert!(ctx
+            .client
+            .try_increase_allowance(&alice, &spender, &100_i128, &1000_u32)
+            .is_err());
+        assert_eq!(ctx.client.allowance(&alice, &spender), 0);
+    }
+
+    #[test]
+    fn test_increase_allowance_fails_when_signed_by_spender() {
+        let ctx = setup();
+        let alice = Address::generate(&ctx.env);
+        let spender = Address::generate(&ctx.env);
+
+        wrong_signer(
+            &ctx,
+            &spender,
+            "increase_allowance",
+            (alice.clone(), spender.clone(), 100_i128, 1000_u32).into_val(&ctx.env),
+        );
+        assert!(ctx
+            .client
+            .try_increase_allowance(&alice, &spender, &100_i128, &1000_u32)
+            .is_err());
+    }
+
+    #[test]
+    fn test_decrease_allowance_fails_without_from_auth() {
+        let ctx = setup();
+        let alice = Address::generate(&ctx.env);
+        let spender = Address::generate(&ctx.env);
+        ctx.env.mock_all_auths();
+        ctx.client.approve(&alice, &spender, &500_i128, &1000_u32);
+
+        ctx.env.mock_auths(&[]);
+        assert!(ctx
+            .client
+            .try_decrease_allowance(&alice, &spender, &100_i128, &1000_u32)
+            .is_err());
+        assert_eq!(ctx.client.allowance(&alice, &spender), 500);
+    }
+
+    #[test]
+    fn test_mint_fails_when_signed_by_non_admin() {
+        let ctx = setup();
+        let attacker = Address::generate(&ctx.env);
+
+        wrong_signer(
+            &ctx,
+            &attacker,
+            "mint",
+            (attacker.clone(), 1000_i128).into_val(&ctx.env),
+        );
+        assert!(ctx.client.try_mint(&attacker, &1000_i128).is_err());
+        assert_eq!(ctx.client.total_supply(), 0);
+    }
+
+    #[test]
+    fn test_set_mint_limit_fails_without_admin_auth() {
+        let ctx = setup();
+        ctx.env.mock_auths(&[]);
+        assert!(ctx.client.try_set_mint_limit(&100_i128, &10_u32).is_err());
+        assert_eq!(ctx.client.mint_limit(), None);
+    }
+
+    #[test]
+    fn test_set_max_supply_fails_without_admin_auth() {
+        let ctx = setup();
+        ctx.env.mock_auths(&[]);
+        assert!(ctx.client.try_set_max_supply(&Some(1_000_i128)).is_err());
+        assert_eq!(ctx.client.max_supply(), None);
+    }
+
+    #[test]
+    fn test_set_max_supply_fails_when_signed_by_non_admin() {
+        let ctx = setup();
+        let attacker = Address::generate(&ctx.env);
+        wrong_signer(
+            &ctx,
+            &attacker,
+            "set_max_supply",
+            (Some(1_000_i128),).into_val(&ctx.env),
+        );
+        assert!(ctx.client.try_set_max_supply(&Some(1_000_i128)).is_err());
+    }
+
+    #[test]
+    fn test_pause_fails_without_admin_auth() {
+        let ctx = setup();
+        ctx.env.mock_auths(&[]);
+        assert!(ctx.client.try_pause().is_err());
+        assert!(!ctx.client.paused());
+    }
+
+    #[test]
+    fn test_pause_fails_when_signed_by_non_admin() {
+        let ctx = setup();
+        let attacker = Address::generate(&ctx.env);
+        wrong_signer(&ctx, &attacker, "pause", ().into_val(&ctx.env));
+        assert!(ctx.client.try_pause().is_err());
+        assert!(!ctx.client.paused());
+    }
+
+    #[test]
+    fn test_unpause_fails_without_admin_auth() {
+        let ctx = setup();
+        ctx.env.mock_all_auths();
+        ctx.client.pause();
+
+        ctx.env.mock_auths(&[]);
+        assert!(ctx.client.try_unpause().is_err());
+        assert!(ctx.client.paused());
+    }
+
+    #[test]
+    fn test_upgrade_fails_without_admin_auth() {
+        let ctx = setup();
+        let hash = BytesN::from_array(&ctx.env, &[0_u8; 32]);
+        ctx.env.mock_auths(&[]);
+        assert!(ctx.client.try_upgrade(&hash).is_err());
+    }
+
+    #[test]
+    fn test_set_metadata_fails_when_signed_by_non_admin() {
+        let ctx = setup();
+        let attacker = Address::generate(&ctx.env);
+        let name = String::from_str(&ctx.env, "Fake");
+        let symbol = String::from_str(&ctx.env, "FAKE");
+        wrong_signer(
+            &ctx,
+            &attacker,
+            "set_metadata",
+            (name.clone(), symbol.clone()).into_val(&ctx.env),
+        );
+        assert!(ctx.client.try_set_metadata(&name, &symbol).is_err());
+        assert_eq!(
+            ctx.client.name(),
+            String::from_str(&ctx.env, "AutoMint Token")
+        );
+    }
+
+    #[test]
+    fn test_cancel_admin_transfer_fails_without_auth() {
+        let ctx = setup();
+        let pending = Address::generate(&ctx.env);
+        ctx.client.set_admin(&pending);
+
+        ctx.env.mock_auths(&[]);
+        assert!(ctx.client.try_cancel_admin_transfer().is_err());
+        assert_eq!(ctx.client.pending_admin(), Some(pending));
+    }
+
+    #[test]
+    fn test_accept_admin_fails_without_auth() {
+        let ctx = setup();
+        let pending = Address::generate(&ctx.env);
+        ctx.client.set_admin(&pending);
+
+        ctx.env.mock_auths(&[]);
+        assert!(ctx.client.try_accept_admin().is_err());
+        assert_eq!(ctx.client.admin(), ctx.admin);
     }
 }
