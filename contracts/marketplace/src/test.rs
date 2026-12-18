@@ -2430,6 +2430,32 @@ fn test_tier_stats_follow_a_scripted_sequence_of_sales() {
 }
 
 #[test]
+fn test_floor_price_and_floor_prices_track_lowest_active_listing_per_tier() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    assert_eq!(h.mkt.floor_price(&MktBotTier::Basic), 0);
+    assert_eq!(h.mkt.floor_prices().len(), 5);
+
+    let bot_basic_low = h.bot.mint_basic(&seller);
+    let bot_basic_high = h.bot.admin_mint(&seller, &BotTier::Basic);
+    let bot_gold = h.bot.admin_mint(&seller, &BotTier::Gold);
+    let low_id = h.mkt.list_bot(&seller, &bot_basic_low, &40_0000000_i128, &h.token.address, &604_800_u64);
+    h.mkt.list_bot(&seller, &bot_basic_high, &75_0000000_i128, &h.token.address, &604_800_u64);
+    h.mkt.list_bot(&seller, &bot_gold, &200_0000000_i128, &h.token.address, &604_800_u64);
+
+    assert_eq!(h.mkt.floor_price(&MktBotTier::Basic), 40_0000000_i128);
+    assert_eq!(h.mkt.floor_price(&MktBotTier::Gold), 200_0000000_i128);
+    assert_eq!(h.mkt.floor_price(&MktBotTier::Silver), 0);
+    let all = h.mkt.floor_prices();
+    assert_eq!(all.get(0).unwrap(), 40_0000000_i128);
+    assert_eq!(all.get(1).unwrap(), 0);
+    assert_eq!(all.get(2).unwrap(), 200_0000000_i128);
+
+    h.mkt.cancel_listing(&seller, &low_id);
+    assert_eq!(h.mkt.floor_price(&MktBotTier::Basic), 75_0000000_i128);
+}
+
+#[test]
 fn test_floor_updates_when_the_cheapest_listing_is_cancelled_or_repriced() {
     let h = setup();
     let seller = Address::generate(&h.env);
