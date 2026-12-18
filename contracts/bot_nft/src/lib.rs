@@ -331,6 +331,8 @@ impl BotNFTContract {
         admin.require_auth();
         require_migration_or_first_set(&env, &DataKey::Accrual)?;
         env.storage().instance().set(&DataKey::Accrual, &accrual);
+        env.events()
+            .publish((symbol_short!("set_accr"),), (admin, accrual));
         Ok(())
     }
 
@@ -367,6 +369,8 @@ impl BotNFTContract {
         env.storage()
             .instance()
             .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+        env.events()
+            .publish((symbol_short!("set_mkt"),), (admin, marketplace));
         Ok(())
     }
 
