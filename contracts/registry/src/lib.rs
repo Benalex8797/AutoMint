@@ -319,6 +319,11 @@ impl RegistryContract {
 
 #[contractimpl]
 impl RegistryContract {
+    /// Returns the contract crate version as a semver string.
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     /// One-time setup: records the admin, zeroes the cached user count and
     /// the empty leaderboard. Fails with `AlreadyInitialized` if called
     /// twice. Emits `init`.

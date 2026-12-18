@@ -425,6 +425,11 @@ pub struct AccrualContract;
 
 #[contractimpl]
 impl AccrualContract {
+    /// Returns the contract crate version as a semver string.
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     /// One-time setup: stores the admin and the bot_nft / registry / token
     /// contract addresses, reads the token's decimals to derive `amt_scale`
     /// (#410), and wires itself into the bot_nft contract via `set_accrual`
