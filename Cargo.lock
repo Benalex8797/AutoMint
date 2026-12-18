@@ -46,6 +46,7 @@ name = "automint-accrual"
 version = "0.1.0"
 dependencies = [
  "automint-bot-nft",
+ "automint-common",
  "automint-registry",
  "automint-testutils",
  "automint-token",
@@ -56,6 +57,7 @@ dependencies = [
 name = "automint-bot-nft"
 version = "0.1.0"
 dependencies = [
+ "automint-common",
  "automint-registry",
  "automint-testutils",
  "automint-token",
@@ -75,6 +77,7 @@ version = "0.1.0"
 dependencies = [
  "automint-accrual",
  "automint-bot-nft",
+ "automint-common",
  "automint-registry",
  "automint-testutils",
  "automint-token",
@@ -85,6 +88,7 @@ dependencies = [
 name = "automint-registry"
 version = "0.1.0"
 dependencies = [
+ "automint-common",
  "automint-testutils",
  "soroban-sdk",
 ]

@@ -9,6 +9,8 @@
 
 use soroban_sdk::{contracterror, contracttype, Address, Env};
 
+pub mod accrual_math;
+
 /// TTL bump amount: the network's maximum entry TTL extension (3,110,400
 /// ledgers, ~180 days at 5s/ledger). All contracts share this value so TTL
 /// policy cannot drift (#1426).
