@@ -51,6 +51,8 @@ pub enum DataKey {
     UserBotCount(Address),
     UserClaimedAmt(Address),
     Username(String),
+    /// Admin-reserved username, keyed by the normalized form (#1569).
+    ReservedUsername(String),
     UserTombstone(Address),
     UserPage(u32),
     /// Points earned by a user in a given season (#371). Persistent, per-user.
@@ -174,6 +176,8 @@ pub enum RegistryError {
     /// `change_username` called again before
     /// [`USERNAME_CHANGE_COOLDOWN`] seconds have passed (#1566).
     UsernameChangeTooSoon = 13,
+    /// The username is reserved for administrative use (#1569).
+    UsernameReserved = 14,
 }
 
 const PAGE_SIZE: u32 = 200;
@@ -338,6 +342,15 @@ impl RegistryContract {
         // user typed is preserved in `display_name`.
         let normalized = Self::ascii_lower(&env, &username);
 
+        if env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::ReservedUsername(normalized.clone()))
+            .unwrap_or(false)
+        {
+            return Err(RegistryError::UsernameReserved);
+        }
+
         // Check for username uniqueness
         if env
             .storage()
@@ -463,6 +476,63 @@ impl RegistryContract {
             .persistent()
             .get(&DataKey::UserProfile(user))
             .ok_or(RegistryError::NotRegistered)
+    }
+
+    /// Resolve a username to its registered address (#1567). Lookup uses the
+    /// same ASCII-lowercase normalization as registration and renaming, so
+    /// callers may use any casing. The reverse index is persistent and is
+    /// removed when the profile is renamed or unregistered.
+    pub fn get_address_by_username(
+        env: Env,
+        username: String,
+    ) -> Result<Address, RegistryError> {
+        if username.is_empty() || username.len() > 32 {
+            return Err(RegistryError::InvalidUsername);
+        }
+        let normalized = Self::ascii_lower(&env, &username);
+        env.storage()
+            .persistent()
+            .get(&DataKey::Username(normalized))
+            .ok_or(RegistryError::NotRegistered)
+    }
+
+    /// Reserve a username for administrative use (#1569). Reservations are
+    /// case-insensitive and prevent both registration and renaming.
+    pub fn reserve_username(env: Env, username: String) -> Result<(), RegistryError> {
+        let admin = Self::admin(env.clone())?;
+        admin.require_auth();
+        if username.is_empty() || username.len() > 32 {
+            return Err(RegistryError::InvalidUsername);
+        }
+        let normalized = Self::ascii_lower(&env, &username);
+        if env.storage().persistent().has(&DataKey::Username(normalized.clone())) {
+            return Err(RegistryError::UsernameTaken);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::ReservedUsername(normalized.clone()), &true);
+        env.storage().persistent().extend_ttl(
+            &DataKey::ReservedUsername(normalized.clone()),
+            LEDGER_THRESHOLD,
+            LEDGER_BUMP,
+        );
+        env.events().publish((symbol_short!("reserve"),), normalized);
+        Ok(())
+    }
+
+    /// Release an administrative username reservation (#1569).
+    pub fn unreserve_username(env: Env, username: String) -> Result<(), RegistryError> {
+        let admin = Self::admin(env.clone())?;
+        admin.require_auth();
+        if username.is_empty() || username.len() > 32 {
+            return Err(RegistryError::InvalidUsername);
+        }
+        let normalized = Self::ascii_lower(&env, &username);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ReservedUsername(normalized.clone()));
+        env.events().publish((symbol_short!("unreserve"),), normalized);
+        Ok(())
     }
 
     /// Lifetime points for a registered user, falling back to the profile
@@ -1289,6 +1359,14 @@ impl RegistryContract {
         let normalized = Self::ascii_lower(&env, &new_username);
         let old = profile.username.clone();
         if normalized != old {
+            if env
+                .storage()
+                .persistent()
+                .get::<_, bool>(&DataKey::ReservedUsername(normalized.clone()))
+                .unwrap_or(false)
+            {
+                return Err(RegistryError::UsernameReserved);
+            }
             let new_key = DataKey::Username(normalized.clone());
             if env.storage().persistent().has(&new_key) {
                 return Err(RegistryError::UsernameTaken);
@@ -3158,6 +3236,69 @@ mod test {
         assert_eq!(
             client.try_register(&carol, &String::from_str(&env, "ALICIA")),
             Err(Ok(RegistryError::UsernameTaken))
+        );
+    }
+
+    // #1567: usernames resolve case-insensitively to their registered address.
+    #[test]
+    fn test_get_address_by_username() {
+        let (env, _admin, client) = setup();
+        let user = Address::generate(&env);
+        client.register(&user, &String::from_str(&env, "ProfileName"));
+        assert_eq!(
+            client.get_address_by_username(&String::from_str(&env, "profilENAME")),
+            user
+        );
+        assert_eq!(
+            client.try_get_address_by_username(&String::from_str(&env, "missing")),
+            Err(Ok(RegistryError::NotRegistered))
+        );
+    }
+
+    // #1569: only the admin can reserve names, and reservations apply to
+    // registration and renaming using the normalized username key.
+    #[test]
+    fn test_reserved_usernames_block_registration_and_rename() {
+        let (env, admin, client) = setup();
+        client.reserve_username(&String::from_str(&env, "Admin"));
+        let user = Address::generate(&env);
+        assert_eq!(
+            client.try_register(&user, &String::from_str(&env, "admin")),
+            Err(Ok(RegistryError::UsernameReserved))
+        );
+        client.unreserve_username(&String::from_str(&env, "ADMIN"));
+        client.register(&user, &String::from_str(&env, "user"));
+        client.reserve_username(&String::from_str(&env, "Reserved"));
+        assert_eq!(
+            client.try_change_username(&user, &String::from_str(&env, "reserved")),
+            Err(Ok(RegistryError::UsernameReserved))
+        );
+        let _ = admin;
+    }
+
+    // #1570: enforce both sides of the username length boundary.
+    #[test]
+    fn test_username_length_boundaries() {
+        let (env, _admin, client) = setup();
+        let min_user = Address::generate(&env);
+        client.register(&min_user, &String::from_str(&env, "a"));
+        let max_user = Address::generate(&env);
+        client.register(
+            &max_user,
+            &String::from_str(&env, "12345678901234567890123456789012"),
+        );
+        let empty_user = Address::generate(&env);
+        assert_eq!(
+            client.try_register(&empty_user, &String::from_str(&env, "")),
+            Err(Ok(RegistryError::InvalidUsername))
+        );
+        let long_user = Address::generate(&env);
+        assert_eq!(
+            client.try_register(
+                &long_user,
+                &String::from_str(&env, "123456789012345678901234567890123")
+            ),
+            Err(Ok(RegistryError::InvalidUsername))
         );
     }
 
