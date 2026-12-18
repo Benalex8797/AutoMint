@@ -162,6 +162,10 @@ pub enum DataKey {
     MigrationOpen,
     /// On-chain level for a bot, incremented per settled claim (#1585).
     BotLevel(u64),
+    /// Collection-level royalty basis points (0..=10_000) (#1595).
+    RoyaltyBps,
+    /// Collection-level royalty recipient (#1595).
+    RoyaltyRecipient,
 }
 
 /// Stored data for a single-token approval.
@@ -312,6 +316,12 @@ impl BotNFTContract {
         env.storage()
             .instance()
             .set(&DataKey::TierRate(BotTier::Diamond), &500u64);
+
+        // Collection royalty defaults to zero bps paid to the admin (#1595).
+        env.storage().instance().set(&DataKey::RoyaltyBps, &0u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::RoyaltyRecipient, &admin);
 
         env.storage()
             .instance()
@@ -560,18 +570,28 @@ impl BotNFTContract {
         }
     }
 
+    /// Check-only capacity gate for one more mint of `tier`, without
+    /// writing supply. `SupplyCapExceeded` at the hard ceiling,
+    /// `TierSoldOut` at the admin cap. Call *before* taking payment so a
+    /// sold-out tier fails before any token transfer (#1593).
+    fn ensure_tier_capacity(env: &Env, tier: BotTier) -> Result<(), BotNFTError> {
+        let next = Self::read_tier_supply(env, tier).saturating_add(1);
+        if next > Self::hard_tier_cap(tier) {
+            return Err(BotNFTError::SupplyCapExceeded);
+        }
+        let admin_cap = Self::admin_tier_cap(env, tier);
+        if admin_cap > 0 && next > admin_cap {
+            return Err(BotNFTError::TierSoldOut);
+        }
+        Ok(())
+    }
+
     /// Take one supply slot in `tier`, enforcing both caps, and persist the
     /// new tier supply. `SupplyCapExceeded` for the hard ceiling,
     /// `TierSoldOut` for the admin cap. Used by mint and upgrade (#1592).
     fn take_tier_slot(env: &Env, tier: BotTier) -> Result<(), BotNFTError> {
+        Self::ensure_tier_capacity(env, tier)?;
         let supply = Self::read_tier_supply(env, tier).saturating_add(1);
-        if supply > Self::hard_tier_cap(tier) {
-            return Err(BotNFTError::SupplyCapExceeded);
-        }
-        let admin_cap = Self::admin_tier_cap(env, tier);
-        if admin_cap > 0 && supply > admin_cap {
-            return Err(BotNFTError::TierSoldOut);
-        }
         Self::write_tier_supply(env, tier, supply);
         Ok(())
     }
@@ -635,14 +655,20 @@ impl BotNFTContract {
     ///
     /// Auth: `owner.require_auth()`.
     ///
-    /// Errors: `NotInitialized`, a token transfer failure on insufficient
-    /// balance, plus every error `do_mint` can raise (`SupplyCapExceeded`,
-    /// `TierSoldOut`, `Overflow`). Returns the new bot id.
+    /// Errors: `NotInitialized`, `SupplyCapExceeded` / `TierSoldOut` when
+    /// the tier is full (raised before any payment is taken), a token
+    /// transfer failure on insufficient balance, plus every error `do_mint`
+    /// can raise (`Overflow`). Returns the new bot id.
     pub fn mint_tier(env: Env, owner: Address, tier: BotTier) -> Result<u64, BotNFTError> {
         if !env.storage().instance().has(&DataKey::Initialized) {
             return Err(BotNFTError::NotInitialized);
         }
         owner.require_auth();
+
+        // Reject sold-out tiers before taking payment, so a failed mint
+        // never charges the buyer and the cap error surfaces without a
+        // token call (#1593).
+        Self::ensure_tier_capacity(&env, tier)?;
 
         // Charge the purchase price (transfer fails on insufficient balance).
         let price = tier.price();
@@ -730,6 +756,16 @@ impl BotNFTContract {
 
     /// Mint a bot, derive deterministic traits, track tier supply, and notify
     /// the registry. `is_grant` selects the event topic (`grant` vs `mint`).
+    ///
+    /// State-write order (checks-effects-interactions, #1594):
+    ///  1. Capacity checks and local state writes: id counter, tier supply,
+    ///     total supply, bot record, owner list, tier index.
+    ///  2. Cross-contract calls: registry `increment_bot_count`, then accrual
+    ///     `sync_rate_from_bot_nft`. Both are best-effort; a failure never
+    ///     rolls back the writes in step 1.
+    /// Soroban rejects re-entry into this contract from those callees, so a
+    /// malicious registry/accrual/token cannot observe a half-written mint
+    /// and act on it.
     fn do_mint(
         env: &Env,
         owner: &Address,
@@ -1006,7 +1042,17 @@ impl BotNFTContract {
     // ── Internal transfer implementation ──────────────────────────────────────
 
     /// Shared transfer logic used by both `transfer` and `transfer_from`.
-    /// Clears any single-token approval for `bot_id` as part of the transfer.
+    ///
+    /// State-write order (checks-effects-interactions, #1594):
+    ///  1. Clear any single-token approval for `bot_id` first, before the
+    ///     owner changes, so a former approved address can never move the
+    ///     bot after this call (#1588).
+    ///  2. Local state writes: owner record and both owners' bot lists.
+    ///  3. Cross-contract calls: accrual rate syncs for `from` and `to`,
+    ///     then marketplace `on_bot_moved` (skipped when the destination is
+    ///     the marketplace itself). Both are best-effort and see the
+    ///     post-transfer ownership; Soroban rejects re-entry into this
+    ///     contract from those callees.
     fn do_transfer(
         env: &Env,
         bot_id: u64,
@@ -1014,6 +1060,12 @@ impl BotNFTContract {
         from: &Address,
         to: &Address,
     ) -> Result<(), BotNFTError> {
+        // ERC-721: clear single-token approval on any transfer, before the
+        // owner changes, so a former approved address cannot move the bot.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Approval(bot_id));
+
         let stored = StoredBotNFT {
             id: bot.id,
             tier: bot.tier,
@@ -1033,11 +1085,6 @@ impl BotNFTContract {
         env.storage()
             .instance()
             .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
-
-        // ERC-721 §: clear single-token approval on any transfer.
-        env.storage()
-            .persistent()
-            .remove(&DataKey::Approval(bot_id));
 
         Self::remove_bot_from_user(env, from, bot_id);
         Self::add_bot_to_user(env, to, bot_id);
@@ -1387,6 +1434,60 @@ impl BotNFTContract {
             String::from_str(&env, "BOT"),
             base,
         ))
+    }
+
+    // ─── Collection royalty (#1595) ───────────────────────────────────
+
+    /// Collection-level royalty basis points (0..=10_000).
+    pub fn royalty_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::RoyaltyBps)
+            .unwrap_or(0)
+    }
+
+    /// Collection-level royalty recipient (defaults to the admin).
+    pub fn royalty_recipient(env: Env) -> Result<Address, BotNFTError> {
+        if let Some(recipient) = env.storage().instance().get(&DataKey::RoyaltyRecipient) {
+            return Ok(recipient);
+        }
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(BotNFTError::NotInitialized)
+    }
+
+    /// Combined collection royalty read: `(recipient, bps)`. Single source
+    /// of truth for the marketplace and external viewers (#1595).
+    pub fn royalty_info(env: Env) -> Result<(Address, u32), BotNFTError> {
+        let recipient = Self::royalty_recipient(env.clone())?;
+        Ok((recipient, Self::royalty_bps(env)))
+    }
+
+    /// Admin-only: set the collection royalty recipient and basis points.
+    /// `bps` must be `<= 10_000` (100%).
+    ///
+    /// Errors: `NotInitialized`, `InvalidAmount` when `bps > 10_000`.
+    pub fn set_royalty(env: Env, recipient: Address, bps: u32) -> Result<(), BotNFTError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(BotNFTError::NotInitialized)?;
+        admin.require_auth();
+        if bps > 10_000 {
+            return Err(BotNFTError::InvalidAmount);
+        }
+        env.storage().instance().set(&DataKey::RoyaltyBps, &bps);
+        env.storage()
+            .instance()
+            .set(&DataKey::RoyaltyRecipient, &recipient);
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+        env.events()
+            .publish((symbol_short!("royalty"),), (recipient, bps));
+        Ok(())
     }
 
     // ─── Issue #387: Registry management ─────────────────────────────────
@@ -3825,6 +3926,57 @@ mod approval_tests {
         assert_eq!(client.get_approved(&bot_id), None);
     }
 
+    // #1588: after an owner-direct transfer, the former approved address
+    // must not be able to move the bot.
+    #[test]
+    fn test_former_approver_cannot_move_after_owner_transfer() {
+        let (env, _admin, registry, _token, client) = setup();
+        let owner = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let new_owner = Address::generate(&env);
+        let other = Address::generate(&env);
+        register_user(&env, &registry, &owner, "owner");
+        register_user(&env, &registry, &new_owner, "new_owner");
+        register_user(&env, &registry, &other, "other");
+
+        let bot_id = client.mint_basic(&owner);
+        client.approve(&owner, &spender, &bot_id, &1000);
+
+        client.transfer(&bot_id, &owner, &new_owner);
+        assert_eq!(client.get_approved(&bot_id), None);
+
+        assert_eq!(
+            client.try_transfer_from(&spender, &new_owner, &other, &bot_id),
+            Err(Ok(BotNFTError::NotApproved))
+        );
+        assert_eq!(client.get_bot(&bot_id).owner, new_owner);
+    }
+
+    // #1588: operator transfers must also drop any single-token approval.
+    #[test]
+    fn test_operator_transfer_also_clears_single_token_approval() {
+        let (env, _admin, registry, _token, client) = setup();
+        let owner = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let operator = Address::generate(&env);
+        let new_owner = Address::generate(&env);
+        let other = Address::generate(&env);
+        register_user(&env, &registry, &owner, "owner");
+        register_user(&env, &registry, &new_owner, "new_owner");
+        register_user(&env, &registry, &other, "other");
+
+        let bot_id = client.mint_basic(&owner);
+        client.approve(&owner, &spender, &bot_id, &1000);
+        client.set_approval_for_all(&owner, &operator, true);
+
+        client.transfer_from(&operator, &owner, &new_owner, &bot_id);
+        assert_eq!(client.get_approved(&bot_id), None);
+        assert_eq!(
+            client.try_transfer_from(&spender, &new_owner, &other, &bot_id),
+            Err(Ok(BotNFTError::NotApproved))
+        );
+    }
+
     #[test]
     fn test_is_approved_for_all_owner_is_always_true() {
         let (env, _admin, _registry, _token, client) = setup();
@@ -4137,5 +4289,258 @@ mod lifecycle_tests {
         let alice = Address::generate(env);
         client.admin_mint(&alice, &BotTier::Basic);
         assert_eq!(client.tier_remaining(&BotTier::Basic), 999);
+    }
+
+    // ── #1593 tier-supply exhaustion boundaries ─────────────────────────
+
+    #[test]
+    fn admin_cap_boundary_at_cap_succeeds_and_cap_plus_one_fails() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        client.set_tier_cap(&BotTier::Silver, &2);
+
+        // At cap: the mint that fills the last slot succeeds.
+        client.admin_mint(&alice, &BotTier::Silver);
+        client.admin_mint(&alice, &BotTier::Silver);
+        assert_eq!(client.tier_supply(&BotTier::Silver), 2);
+        assert_eq!(client.tier_remaining(&BotTier::Silver), 0);
+
+        // Cap+1: the next mint fails with a clear error.
+        assert_eq!(
+            client.try_admin_mint(&alice, &BotTier::Silver),
+            Err(Ok(BotNFTError::TierSoldOut))
+        );
+        assert_eq!(client.tier_supply(&BotTier::Silver), 2);
+    }
+
+    #[test]
+    fn hard_cap_boundary_at_cap_succeeds_and_cap_plus_one_fails() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+
+        // At cap: exactly MAX_TIER_SUPPLY mints of a paid tier succeed.
+        for _ in 0..MAX_TIER_SUPPLY {
+            client.admin_mint(&alice, &BotTier::Gold);
+        }
+        assert_eq!(client.tier_supply(&BotTier::Gold), MAX_TIER_SUPPLY);
+        assert_eq!(client.tier_remaining(&BotTier::Gold), 0);
+
+        // Cap+1 fails on every mint path with the hard-cap error.
+        assert_eq!(
+            client.try_admin_mint(&alice, &BotTier::Gold),
+            Err(Ok(BotNFTError::SupplyCapExceeded))
+        );
+        fund_user(env, &d.token_id, &alice, BotTier::Gold.price());
+        assert_eq!(
+            client.try_mint_tier(&alice, &BotTier::Gold),
+            Err(Ok(BotNFTError::SupplyCapExceeded))
+        );
+    }
+
+    #[test]
+    fn mint_tier_sold_out_takes_no_payment() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        register_user(env, &d.registry_id, &alice, "alice");
+        client.set_tier_cap(&BotTier::Bronze, &1);
+        let funds = BotTier::Bronze.price() * 2;
+        fund_user(env, &d.token_id, &alice, funds);
+
+        // At cap: the paid mint succeeds and charges once.
+        client.mint_tier(&alice, &BotTier::Bronze);
+        assert_eq!(d.token.balance(&alice), funds - BotTier::Bronze.price());
+        assert_eq!(
+            client.treasury_balance(&d.token_id),
+            BotTier::Bronze.price()
+        );
+
+        // Cap+1: the error is raised before any payment is taken.
+        assert_eq!(
+            client.try_mint_tier(&alice, &BotTier::Bronze),
+            Err(Ok(BotNFTError::TierSoldOut))
+        );
+        assert_eq!(d.token.balance(&alice), funds - BotTier::Bronze.price());
+        assert_eq!(
+            client.treasury_balance(&d.token_id),
+            BotTier::Bronze.price()
+        );
+    }
+}
+
+// ── #1594: state-write order versus cross-contract calls ─────────────────
+#[cfg(test)]
+mod cross_contract_order_tests {
+    use super::*;
+    use automint_testutils::{deploy_all, register_user};
+    use soroban_sdk::{contract, contractimpl, testutils::Address as _, Address, Env};
+
+    /// Registry that rejects every call, so the registry leg of a mint is
+    /// guaranteed to fail and we can observe which writes survived it.
+    #[contract]
+    struct FailingRegistryContract;
+
+    #[contractimpl]
+    impl FailingRegistryContract {
+        pub fn increment_bot_count(
+            _env: Env,
+            _user: Address,
+        ) -> Result<(), automint_registry::RegistryError> {
+            Err(automint_registry::RegistryError::Unauthorized)
+        }
+
+        pub fn decrement_bot_count(
+            _env: Env,
+            _user: Address,
+        ) -> Result<(), automint_registry::RegistryError> {
+            Err(automint_registry::RegistryError::Unauthorized)
+        }
+    }
+
+    // The local state writes of a mint land before the registry call and
+    // survive its failure: effects run before interactions (#1594).
+    #[test]
+    fn mint_writes_local_state_before_the_registry_call() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let reg_id = env.register_contract(None, FailingRegistryContract);
+        let id = env.register_contract(None, BotNFTContract);
+        let client = BotNFTContractClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &reg_id, &Address::generate(&env));
+
+        let user = Address::generate(&env);
+        let bot_id = client.mint_basic(&user);
+
+        // Every local effect of the mint is already committed even though
+        // the registry rejected `increment_bot_count`.
+        assert_eq!(client.tier_supply(&BotTier::Basic), 1);
+        assert_eq!(client.total_supply(), 1);
+        assert_eq!(client.next_id(), 2);
+        assert_eq!(client.get_bot(&bot_id).owner, user);
+        assert_eq!(client.get_user_bots(&user).len(), 1);
+        assert!(client.registry_fail_count() > 0);
+    }
+
+    // A failing accrual sync is best-effort: the transfer still lands and
+    // the ownership write is not rolled back (#1594).
+    #[test]
+    fn transfer_survives_accrual_sync_failure() {
+        let d = deploy_all(Env::default());
+        let client = BotNFTContractClient::new(&d.env, &d.bot_nft_id);
+        let alice = Address::generate(&d.env);
+        let bob = Address::generate(&d.env);
+        register_user(&d.env, &d.registry_id, &alice, "alice");
+        register_user(&d.env, &d.registry_id, &bob, "bob");
+
+        let bot_id = client.admin_mint(&alice, &BotTier::Gold);
+
+        // Frozen users make accrual's sync fail; the transfer must not.
+        let mut users = Vec::new(&d.env);
+        users.push_back(alice.clone());
+        users.push_back(bob.clone());
+        d.accrual.freeze_batch(&users);
+
+        client.transfer(&bot_id, &alice, &bob);
+
+        assert_eq!(client.get_bot(&bot_id).owner, bob);
+        assert_eq!(client.get_user_bots(&alice).len(), 0);
+        assert_eq!(client.get_user_bots(&bob).len(), 1);
+    }
+
+    // The accrual sync runs after the owner record is rewritten, so it
+    // records the post-transfer rates, not the pre-transfer ones (#1594).
+    #[test]
+    fn transfer_syncs_accrual_with_post_transfer_rates() {
+        let d = deploy_all(Env::default());
+        let client = BotNFTContractClient::new(&d.env, &d.bot_nft_id);
+        let alice = Address::generate(&d.env);
+        let bob = Address::generate(&d.env);
+        register_user(&d.env, &d.registry_id, &alice, "alice");
+        register_user(&d.env, &d.registry_id, &bob, "bob");
+
+        let bot_id = client.admin_mint(&alice, &BotTier::Gold);
+        let rate = client.get_bot(&bot_id).accrual_rate;
+        d.accrual.start_accrual(&alice);
+        assert_eq!(d.accrual.get_accrual_state(&alice).unwrap().rate, rate);
+
+        client.transfer(&bot_id, &alice, &bob);
+
+        // Alice keeps no bots, so the sync that followed the ownership
+        // write brought her rate to 0.
+        assert_eq!(client.get_user_total_rate(&alice), 0);
+        assert_eq!(d.accrual.get_accrual_state(&alice).unwrap().rate, 0);
+        assert_eq!(client.get_bot(&bot_id).owner, bob);
+    }
+}
+
+// ── #1595: collection-level royalty read ────────────────────────────────
+#[cfg(test)]
+mod royalty_tests {
+    use super::test::setup;
+    use super::*;
+    use automint_testutils::register_user;
+    use soroban_sdk::testutils::Address as _;
+
+    // Royalty defaults to 0 bps paid to the admin (#1595).
+    #[test]
+    fn royalty_defaults_after_initialize() {
+        let (env, admin, registry, _token, client) = setup();
+        let user = Address::generate(&env);
+        register_user(&env, &registry, &user, "user");
+
+        assert_eq!(client.royalty_bps(), 0);
+        assert_eq!(client.royalty_recipient(), admin);
+        assert_eq!(client.royalty_info(), (admin, 0));
+    }
+
+    // `set_royalty` updates both halves of the read (#1595).
+    #[test]
+    fn set_royalty_updates_recipient_and_bps() {
+        let (env, _admin, registry, _token, client) = setup();
+        let user = Address::generate(&env);
+        register_user(&env, &registry, &user, "user");
+        let recipient = Address::generate(&env);
+
+        client.set_royalty(&recipient, &250);
+
+        assert_eq!(client.royalty_bps(), 250);
+        assert_eq!(client.royalty_recipient(), recipient);
+        // `royalty_info` is the combined single source of truth.
+        assert_eq!(client.royalty_info(), (recipient, 250));
+
+        // 10_000 bps (100%) is the accepted maximum.
+        client.set_royalty(&recipient, &10_000);
+        assert_eq!(client.royalty_info(), (recipient, 10_000));
+    }
+
+    // A bps above 100% is rejected (#1595).
+    #[test]
+    fn set_royalty_rejects_bps_above_10000() {
+        let (env, _admin, registry, _token, client) = setup();
+        let user = Address::generate(&env);
+        register_user(&env, &registry, &user, "user");
+        let recipient = Address::generate(&env);
+
+        assert_eq!(
+            client.try_set_royalty(&recipient, &10_001),
+            Err(Ok(BotNFTError::InvalidAmount))
+        );
+        // The previous royalty is untouched by the rejected call.
+        assert_eq!(client.royalty_info(), (client.royalty_recipient(), 0));
+    }
+
+    // Only the admin may set the royalty (#1595).
+    #[test]
+    fn set_royalty_requires_admin_auth() {
+        let (env, _admin, registry, _token, client) = setup();
+        let user = Address::generate(&env);
+        register_user(&env, &registry, &user, "user");
+        let recipient = Address::generate(&env);
+
+        env.mock_auths(&[]);
+        assert!(client.try_set_royalty(&recipient, &100).is_err());
     }
 }
