@@ -3537,7 +3537,7 @@ mod offers_and_fees {
     #[test]
     fn escrowed_offer_funds_are_never_withdrawable_as_fees() {
         let h = setup();
-        let (_seller, _buyer, _bot_id, _offer_id) = offer_setup(&h);
+        let (seller, _buyer, _bot_id, offer_id) = offer_setup(&h);
         // The contract holds PRICE in escrow but has accrued nothing.
         assert_eq!(h.token.balance(&h.mkt.address), PRICE);
         assert_eq!(h.mkt.fees_accrued(&h.token.address), 0);
@@ -3549,6 +3549,10 @@ mod offers_and_fees {
         // A currency with no activity at all reads as zero too.
         let other = Address::generate(&h.env);
         assert_eq!(h.mkt.fees_accrued(&other), 0);
+        // Invariant (#1609): contract balance equals open offers plus accrued fees.
+        assert_eq!(h.token.balance(&h.mkt.address), PRICE + h.mkt.fees_accrued(&h.token.address));
+        h.mkt.accept_offer(&seller, &offer_id);
+        assert_eq!(h.token.balance(&h.mkt.address), h.mkt.fees_accrued(&h.token.address));
     }
 
     #[test]
@@ -3562,6 +3566,105 @@ mod offers_and_fees {
             .mkt
             .try_withdraw_fees(&h.token.address, &treasury, &1)
             .is_err());
+    }
+
+    #[test]
+    fn escrow_balance_invariant_holds_across_offers_sales_and_withdrawals() {
+        let h = setup();
+        let seller1 = Address::generate(&h.env);
+        let seller2 = Address::generate(&h.env);
+        let buyer1 = Address::generate(&h.env);
+        let buyer2 = Address::generate(&h.env);
+        let treasury = Address::generate(&h.env);
+        let bot1 = h.bot.mint_basic(&seller1);
+        let bot2 = h.bot.mint_basic(&seller2);
+        let exp = now(&h) + DAY;
+
+        let check_invariant = || {
+            let mut open_offers = 0_i128;
+            for bot_id in [bot1, bot2] {
+                for offer in h.mkt.get_offers_for_bot(&bot_id).iter() {
+                    if offer.status == OfferStatus::Active {
+                        open_offers += offer.amount;
+                    }
+                }
+            }
+            assert_eq!(
+                h.token.balance(&h.mkt.address),
+                open_offers + h.mkt.fees_accrued(&h.token.address)
+            );
+        };
+
+        check_invariant();
+        h.token.mint(&buyer1, &(PRICE * 3));
+        h.token.mint(&buyer2, &(PRICE * 3));
+        let o1 = h.mkt.make_offer(&buyer1, &bot1, &PRICE, &h.token.address, &exp);
+        let o2 = h.mkt.make_offer(&buyer2, &bot1, &(PRICE + 10_0000000), &h.token.address, &exp);
+        let o3 = h.mkt.make_offer(&buyer1, &bot2, &(PRICE * 2), &h.token.address, &exp);
+        check_invariant();
+        let listing_id = h.mkt.list_bot(&seller1, &bot1, &PRICE, &h.token.address, &WEEK);
+        h.mkt.buy_bot(&buyer2, &listing_id);
+        check_invariant();
+        h.mkt.cancel_offer(&buyer1, &o1);
+        check_invariant();
+        h.mkt.dismiss_offer(&buyer2, &o2);
+        check_invariant();
+        h.mkt.accept_offer(&seller2, &o3);
+        check_invariant();
+        let accrued = h.mkt.fees_accrued(&h.token.address);
+        assert!(accrued > 1);
+        h.mkt.withdraw_fees(&h.token.address, &treasury, &(accrued - 1));
+        check_invariant();
+        h.mkt.withdraw_fees(&h.token.address, &treasury, &1);
+        check_invariant();
+    }
+
+    #[test]
+    fn escrow_balance_invariant_holds_on_expiry_cancel_and_failed_paths() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let buyer = Address::generate(&h.env);
+        let poor_buyer = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        let exp = now(&h) + DAY;
+
+        let check_invariant = || {
+            let mut open_offers = 0_i128;
+            for offer in h.mkt.get_offers_for_bot(&bot_id).iter() {
+                if offer.status == OfferStatus::Active {
+                    open_offers += offer.amount;
+                }
+            }
+            assert_eq!(
+                h.token.balance(&h.mkt.address),
+                open_offers + h.mkt.fees_accrued(&h.token.address)
+            );
+        };
+
+        h.token.mint(&buyer, &(PRICE * 2));
+        h.token.mint(&poor_buyer, &(PRICE - 1));
+        let o_short = h.mkt.make_offer(&buyer, &bot_id, &PRICE, &h.token.address, &exp);
+        let o_long = h.mkt.make_offer(&buyer, &bot_id, &PRICE, &h.token.address, &(exp + WEEK));
+        let listing_id = h.mkt.list_bot(&seller, &bot_id, &PRICE, &h.token.address, &DAY);
+        check_invariant();
+
+        // Failed buy_bot (insufficient funds) must leave escrow and balance untouched.
+        assert!(h.mkt.try_buy_bot(&poor_buyer, &listing_id).is_err());
+        check_invariant();
+
+        // Expiring the listing and one offer preserves the invariant across reclaim and cancel.
+        advance(&h, DAY + 1);
+        h.mkt.reclaim_expired(&listing_id);
+        assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+        check_invariant();
+
+        assert!(h.mkt.try_accept_offer(&seller, &o_short).is_err());
+        h.mkt.cancel_offer(&buyer, &o_short);
+        check_invariant();
+
+        h.mkt.accept_offer(&seller, &o_long);
+        assert_eq!(h.bot.get_bot(&bot_id).owner, buyer);
+        check_invariant();
     }
 
     // ---- checked counters (#335) ----
