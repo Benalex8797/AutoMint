@@ -193,8 +193,28 @@ fn is_frozen(env: &Env, user: &Address) -> bool {
 
 /// Set or clear the freeze flag for `user` and emit `freeze` with the new
 /// state. Shared by the single and batch admin entry points.
-fn set_frozen(env: &Env, user: &Address, frozen: bool) {
+///
+/// Frozen time earns nothing (#1447). Freezing first settles what the user has
+/// already earned (into `carry_points`/`lifetime_points`, so it is not lost),
+/// and unfreezing restarts the accrual clock at the current time, so the frozen
+/// period is never paid out at the old rate afterwards.
+fn set_frozen(env: &Env, user: &Address, frozen: bool) -> Result<(), AccrualError> {
     let key = DataKey::Frozen(user.clone());
+    let accrual_key = DataKey::UserAccrual(user.clone());
+    let now = env.ledger().timestamp();
+    if let Some(mut accrual) = env.storage().persistent().get::<_, UserAccrual>(&accrual_key) {
+        if frozen && !is_frozen(env, user) {
+            let (settled, leftover) = calculate_accrued_points(env, &accrual, now)?;
+            accrual.leftover = leftover;
+            accrual.carry_points = accrual.carry_points.saturating_add(settled);
+            accrual.lifetime_points = accrual.lifetime_points.saturating_add(settled);
+            accrual.last_claim_ts = now;
+            env.storage().persistent().set(&accrual_key, &accrual);
+        } else if !frozen && is_frozen(env, user) {
+            accrual.last_claim_ts = now;
+            env.storage().persistent().set(&accrual_key, &accrual);
+        }
+    }
     if frozen {
         env.storage().persistent().set(&key, &true);
         env.storage()
@@ -205,6 +225,7 @@ fn set_frozen(env: &Env, user: &Address, frozen: bool) {
     }
     env.events()
         .publish((symbol_short!("freeze"), user.clone()), frozen);
+    Ok(())
 }
 
 
@@ -511,11 +532,14 @@ impl AccrualContract {
     /// settled until [`Self::unfreeze`] is called (#413). Emits `freeze`
     /// with `true`.
     ///
+    /// Frozen time earns nothing (#1447): points earned so far are banked at
+    /// freeze, and `unfreeze` restarts the accrual clock at the current time.
+    ///
     /// Auth: admin only. Fails with `NotInitialized` when the contract has
     /// no admin.
     pub fn freeze(env: Env, user: Address) -> Result<(), AccrualError> {
         require_admin(&env)?;
-        set_frozen(&env, &user, true);
+        set_frozen(&env, &user, true)?;
         Ok(())
     }
 
@@ -526,7 +550,7 @@ impl AccrualContract {
     /// no admin.
     pub fn unfreeze(env: Env, user: Address) -> Result<(), AccrualError> {
         require_admin(&env)?;
-        set_frozen(&env, &user, false);
+        set_frozen(&env, &user, false)?;
         Ok(())
     }
 
@@ -542,7 +566,7 @@ impl AccrualContract {
             return Err(AccrualError::BatchTooLarge);
         }
         for user in users.iter() {
-            set_frozen(&env, &user, true);
+            set_frozen(&env, &user, true)?;
         }
         Ok(())
     }
@@ -558,7 +582,7 @@ impl AccrualContract {
             return Err(AccrualError::BatchTooLarge);
         }
         for user in users.iter() {
-            set_frozen(&env, &user, false);
+            set_frozen(&env, &user, false)?;
         }
         Ok(())
     }
@@ -2566,14 +2590,37 @@ mod settle_tests {
         let accrual = AccrualContractClient::new(&d.env, &d.accrual_id);
         let user = accruing_user(&d, "frozen");
         advance(&d.env, 4 * HOUR);
+        // Freezing banks the 4 hours already earned (#1447)...
         accrual.freeze(&user);
         let before = accrual.get_accrual_state(&user).unwrap();
+        // ...and time spent frozen earns nothing, so nothing changes while frozen.
+        advance(&d.env, 6 * HOUR);
         assert_eq!(accrual.settle(&Vec::from_array(&d.env, [user.clone()])), 0);
         assert_eq!(accrual.get_accrual_state(&user).unwrap(), before);
         assert_eq!(points_of(&d, &user), 0);
         accrual.unfreeze(&user);
         assert_eq!(accrual.settle(&Vec::from_array(&d.env, [user.clone()])), 1);
+        // Only the 4 pre-freeze hours are paid, not the 6 frozen ones.
         assert_eq!(points_of(&d, &user), 4);
+    }
+
+    // #1447: the frozen period is never paid out at the old rate after unfreeze.
+    #[test]
+    fn frozen_time_is_not_paid_after_unfreeze() {
+        let d = deploy_all(Env::default());
+        let accrual = AccrualContractClient::new(&d.env, &d.accrual_id);
+        let user = accruing_user(&d, "nofrozenpay");
+        accrual.freeze(&user);
+        advance(&d.env, 10 * HOUR);
+        accrual.unfreeze(&user);
+        assert_eq!(
+            accrual.get_accrual_state(&user).unwrap().last_claim_ts,
+            d.env.ledger().timestamp()
+        );
+        // Earning resumes from the unfreeze moment.
+        advance(&d.env, 2 * HOUR);
+        accrual.settle(&Vec::from_array(&d.env, [user.clone()]));
+        assert_eq!(points_of(&d, &user), 2);
     }
 
     #[test]
