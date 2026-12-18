@@ -146,6 +146,11 @@ pub struct AMTToken;
 
 #[contractimpl]
 impl AMTToken {
+    /// Returns the contract crate version as a semver string.
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     pub fn initialize(
         env: Env,
         admin: Address,

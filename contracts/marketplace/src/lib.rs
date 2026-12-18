@@ -395,6 +395,11 @@ pub struct MarketplaceContract;
 
 #[contractimpl]
 impl MarketplaceContract {
+    /// Returns the contract crate version as a semver string.
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     /// Set the admin and bot_nft addresses. Fails with `AlreadyInitialized` if
     /// called twice. Validates bot_nft contract responds to admin() call, and
     /// seeds the currency allowlist with bot_nft's payment token (#1339).

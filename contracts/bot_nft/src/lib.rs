@@ -266,6 +266,11 @@ pub struct BotNFTContract;
 
 #[contractimpl]
 impl BotNFTContract {
+    /// Returns the contract crate version as a semver string.
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     /// One-time setup: records the admin, registry and payment-token
     /// addresses, resets the id counter to 1, and seeds the default tier
     /// rates (Basic 1, Bronze 5, Silver 25, Gold 100, Diamond 500).
