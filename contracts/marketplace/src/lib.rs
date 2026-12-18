@@ -120,9 +120,12 @@
 //! - `offer_acc`: Emitted when an offer is accepted.
 //!   Topics: ("offer_acc", seller, buyer), Data: (offer_id, bot_id, amount, currency)
 //! - `cancel`: Emitted when a listing is cancelled.
-//!   Topics: ("cancel", seller, listing_id), Data: (bot_id,)
+//!   Topics: ("cancel", seller, listing_id), Data: (bot_id, reason)
+//!   `reason` is `"seller"`, `"expired"`, or `"admin"`.
 //! - `fee_bps_updated`: Emitted when fee basis points change.
 //!   Topics: ("fee_bps_updated",), Data: (old_fee_bps, new_fee_bps)
+//! - `fee_rcpt_upd`: Emitted when the fee recipient changes.
+//!   Topics: ("fee_rcpt_upd",), Data: (old_recipient, new_recipient)
 //! - `min_price_updated`: Emitted when min_price for a currency changes.
 //!   Topics: ("min_price_updated", currency), Data: (old_min, new_min)
 //! - `bot_nft_updated`: Emitted when bot NFT address changes.
@@ -242,6 +245,9 @@ pub struct Listing {
     pub currency: Address,
     pub listed_at: u64,
     pub active: bool,
+    /// Platform fee in basis points locked at listing creation (#1596).
+    /// Fee changes apply only to new listings.
+    pub fee_bps: u32,
     /// Unix timestamp (seconds) after which the listing is considered expired.
     /// `buy_bot` rejects purchases past this time; `reclaim_expired` returns
     /// the bot to the seller. Bounded to 1–90 days from `listed_at` (#423).
@@ -281,6 +287,8 @@ pub struct Config {
     pub bot_nft: Address,
     pub fee_bps: u32,
     pub royalty_bps: u32,
+    /// Destination for platform-fee withdrawals (#1597).
+    pub fee_recipient: Address,
 }
 
 /// A buyer's escrowed bid for a bot (#425).
@@ -390,6 +398,9 @@ pub const USER_HISTORY_PAGE_SIZE: u32 = 50;
 /// Most history entries one paginated read returns (#916).
 pub const MAX_HISTORY_PAGE_LIMIT: u32 = 50;
 
+/// Hard upper bound on the platform fee, 10% (#1596).
+pub const MAX_FEE_BPS: u32 = 1_000;
+
 #[contract]
 pub struct MarketplaceContract;
 
@@ -417,6 +428,9 @@ impl MarketplaceContract {
 
         Self::probe_bot_nft(&env, &bot_nft)?;
 
+        if fee_bps > MAX_FEE_BPS {
+            return Err(MarketplaceError::InvalidPrice);
+        }
         if (fee_bps as u64) + (royalty_bps as u64) > 10_000 {
             return Err(MarketplaceError::InvalidPrice);
         }
@@ -426,6 +440,7 @@ impl MarketplaceContract {
             bot_nft: bot_nft.clone(),
             fee_bps,
             royalty_bps,
+            fee_recipient: admin.clone(),
         };
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage().instance().set(&DataKey::Initialized, &true);
@@ -646,6 +661,7 @@ impl MarketplaceContract {
             currency: currency.clone(),
             listed_at: now,
             active: true,
+            fee_bps: config.fee_bps,
             expires_at: now.saturating_add(duration_secs),
         };
         env.storage()
@@ -804,7 +820,7 @@ impl MarketplaceContract {
             return Err(MarketplaceError::ListingStale);
         }
 
-        let platform_fee = match Self::bps_of(listing.price, config.fee_bps) {
+        let platform_fee = match Self::bps_of(listing.price, listing.fee_bps) {
             Ok(f) => f,
             Err(e) => {
                 Self::clear_lock(&env);
@@ -989,7 +1005,64 @@ impl MarketplaceContract {
 
         env.events().publish(
             (symbol_short!("cancel"), seller, listing_id),
-            listing.bot_id,
+            (listing.bot_id, symbol_short!("seller")),
+        );
+        Self::clear_lock(&env);
+        Ok(())
+    }
+
+    /// Admin-only force-cancel of any active listing (#1599).
+    ///
+    /// Used to clear listings held by frozen users so buyers are not misled.
+    /// Returns the escrowed bot to the seller and emits `cancel` with reason
+    /// `admin`.
+    pub fn admin_force_cancel(env: Env, listing_id: u64) -> Result<(), MarketplaceError> {
+        Self::check_and_set_lock(&env)?;
+
+        let listing: Listing = match env
+            .storage()
+            .persistent()
+            .get(&DataKey::Listing(listing_id))
+        {
+            Some(l) => l,
+            None => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::ListingNotFound);
+            }
+        };
+
+        if !listing.active {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::ListingNotActive);
+        }
+
+        let config: Config = match env.storage().instance().get(&DataKey::Config) {
+            Some(c) => c,
+            None => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::NotInitialized);
+            }
+        };
+        config.admin.require_auth();
+
+        let marketplace = env.current_contract_address();
+        let bot_client = BotNFTContractClient::new(&env, &config.bot_nft);
+        if bot_client
+            .try_transfer(&listing.bot_id, &marketplace, &listing.seller)
+            .is_err()
+        {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::BotTransferFailed);
+        }
+
+        Self::deactivate_listing(&env, listing_id);
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        env.events().publish(
+            (symbol_short!("cancel"), listing.seller.clone(), listing_id),
+            (listing.bot_id, symbol_short!("admin")),
         );
         Self::clear_lock(&env);
         Ok(())
@@ -1048,6 +1121,10 @@ impl MarketplaceContract {
             .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
 
         env.events().publish(
+            (symbol_short!("cancel"), listing.seller.clone(), listing_id),
+            (listing.bot_id, symbol_short!("expired")),
+        );
+        env.events().publish(
             (
                 Symbol::new(&env, "reclaimed"),
                 listing.seller.clone(),
@@ -1097,7 +1174,8 @@ impl MarketplaceContract {
             .instance()
             .get(&DataKey::Config)
             .ok_or(MarketplaceError::NotInitialized)?;
-        let min_price = Self::min_price_for_currency(&env, &listing.currency, config.fee_bps);
+        // Floor follows the fee locked at listing creation (#1596).
+        let min_price = Self::min_price_for_currency(&env, &listing.currency, listing.fee_bps);
         if new_price < min_price {
             return Err(MarketplaceError::PriceTooLow);
         }
@@ -1393,6 +1471,9 @@ impl MarketplaceContract {
             .get(&DataKey::Config)
             .ok_or(MarketplaceError::NotInitialized)?;
         config.admin.require_auth();
+        if new_fee_bps > MAX_FEE_BPS {
+            return Err(MarketplaceError::InvalidPrice);
+        }
         if (new_fee_bps as u64) + (config.royalty_bps as u64) > 10_000 {
             return Err(MarketplaceError::InvalidPrice);
         }
@@ -1405,6 +1486,31 @@ impl MarketplaceContract {
         env.events().publish(
             (Symbol::new(&env, "fee_bps_upd"),),
             (old_fee_bps, new_fee_bps),
+        );
+        Ok(())
+    }
+
+    /// Change the address that receives platform-fee withdrawals (#1597).
+    /// Admin-only. Emits `fee_rcpt_upd` with `(old, new)`.
+    pub fn set_fee_recipient(
+        env: Env,
+        new_recipient: Address,
+    ) -> Result<(), MarketplaceError> {
+        let mut config: Config = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config)
+            .ok_or(MarketplaceError::NotInitialized)?;
+        config.admin.require_auth();
+        let old = config.fee_recipient.clone();
+        config.fee_recipient = new_recipient.clone();
+        env.storage().instance().set(&DataKey::Config, &config);
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+        env.events().publish(
+            (Symbol::new(&env, "fee_rcpt_upd"),),
+            (old, new_recipient),
         );
         Ok(())
     }
@@ -1842,7 +1948,11 @@ impl MarketplaceContract {
             return Err(MarketplaceError::NotBotOwner);
         };
 
-        let platform_fee = Self::bps_of(offer.amount, config.fee_bps)?;
+        let offer_fee_bps = escrowed_listing
+            .as_ref()
+            .map(|l| l.fee_bps)
+            .unwrap_or(config.fee_bps);
+        let platform_fee = Self::bps_of(offer.amount, offer_fee_bps)?;
         let royalty = Self::bps_of(offer.amount, config.royalty_bps)?;
         let pay_royalty = royalty > 0 && bot.minter != seller;
         let mut seller_payout = offer

@@ -286,6 +286,7 @@ fn test_config_returns_admin_and_bot_nft() {
     assert_eq!(config.admin, h.admin);
     assert_eq!(config.bot_nft, h.bot.address);
     assert_eq!(config.fee_bps, 250u32);
+    assert_eq!(config.fee_recipient, h.admin);
 }
 
 #[test]
@@ -2127,14 +2128,186 @@ fn set_fee_bps_enforces_the_combined_fee_and_royalty_cap() {
         "a rejected fee update must leave the fee unchanged"
     );
 
-    // With no royalty the fee alone may reach 10,000 bps but not exceed it.
-    h.mkt.set_fee_bps(&10_000u32);
-    assert_eq!(h.mkt.config().fee_bps, 10_000);
+    // With no royalty the fee alone is still capped at MAX_FEE_BPS (#1596).
+    h.mkt.set_fee_bps(&1_000u32);
+    assert_eq!(h.mkt.config().fee_bps, 1_000);
     assert_eq!(
-        h.mkt.try_set_fee_bps(&10_001u32),
+        h.mkt.try_set_fee_bps(&1_001u32),
         Err(Ok(MarketplaceError::InvalidPrice))
     );
-    assert_eq!(h.mkt.config().fee_bps, 10_000);
+    assert_eq!(h.mkt.config().fee_bps, 1_000);
+}
+
+#[test]
+fn set_fee_bps_respects_the_hard_upper_bound() {
+    let h = setup();
+    h.env.mock_all_auths();
+    assert_eq!(
+        h.mkt.try_set_fee_bps(&1_001u32),
+        Err(Ok(MarketplaceError::InvalidPrice))
+    );
+    h.mkt.set_fee_bps(&1_000u32);
+    assert_eq!(h.mkt.config().fee_bps, 1_000);
+}
+
+#[test]
+fn initialize_rejects_fee_above_the_hard_upper_bound() {
+    let h = setup();
+    h.env.mock_all_auths();
+    let mkt_id = h.env.register_contract(None, MarketplaceContract);
+    let mkt = MarketplaceContractClient::new(&h.env, &mkt_id);
+    assert_eq!(
+        mkt.try_initialize(&h.admin, &h.bot.address, &1_001u32, &0u32),
+        Err(Ok(MarketplaceError::InvalidPrice))
+    );
+    mkt.initialize(&h.admin, &h.bot.address, &1_000u32, &0u32);
+    assert_eq!(mkt.config().fee_bps, 1_000);
+}
+
+#[test]
+fn fee_change_applies_only_to_new_listings() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+    let price = 100_0000000_i128;
+    let listing_id = h
+        .mkt
+        .list_bot(&seller, &bot_id, &price, &h.token.address, &604_800_u64);
+    let locked = h.mkt.get_listing(&listing_id).fee_bps;
+    assert_eq!(locked, 250);
+
+    h.mkt.set_fee_bps(&500u32);
+    assert_eq!(h.mkt.get_listing(&listing_id).fee_bps, 250);
+
+    let bot2 = h.bot.mint_basic(&seller);
+    let l2 = h
+        .mkt
+        .list_bot(&seller, &bot2, &price, &h.token.address, &604_800_u64);
+    assert_eq!(h.mkt.get_listing(&l2).fee_bps, 500);
+
+    h.token.mint(&buyer, &price);
+    h.mkt.buy_bot(&buyer, &listing_id);
+    // Seller keeps price minus the fee locked on the listing (2.5%).
+    assert_eq!(h.token.balance(&seller), price - price * 250 / 10_000);
+}
+
+#[test]
+fn set_fee_recipient_requires_admin_and_emits_event() {
+    let h = setup();
+    h.env.mock_all_auths();
+    let recipient = Address::generate(&h.env);
+    assert_eq!(h.mkt.config().fee_recipient, h.admin);
+    h.mkt.set_fee_recipient(&recipient);
+    assert_eq!(h.mkt.config().fee_recipient, recipient);
+
+    let events = h.env.events().all();
+    let (_, topics, data) = events.last().unwrap();
+    let topic: Symbol = Symbol::try_from_val(&h.env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic, Symbol::new(&h.env, "fee_rcpt_upd"));
+    let (old, new): (Address, Address) = <(Address, Address)>::try_from_val(&h.env, &data).unwrap();
+    assert_eq!(old, h.admin);
+    assert_eq!(new, recipient);
+}
+
+#[test]
+fn set_fee_recipient_requires_auth() {
+    let h = setup();
+    let recipient = Address::generate(&h.env);
+    h.env.mock_auths(&[]);
+    assert!(h.mkt.try_set_fee_recipient(&recipient).is_err());
+    assert_eq!(h.mkt.config().fee_recipient, h.admin);
+}
+
+#[test]
+fn cancel_listing_event_carries_seller_reason() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+    let listing_id = h
+        .mkt
+        .list_bot(&seller, &bot_id, &100_0000000_i128, &h.token.address, &604_800_u64);
+
+    h.mkt.cancel_listing(&seller, &listing_id);
+
+    let events = h.env.events().all();
+    let (_, topics, data) = events.last().unwrap();
+    let topic: Symbol = Symbol::try_from_val(&h.env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic, symbol_short!("cancel"));
+    let (ev_bot, reason): (u64, Symbol) = <(u64, Symbol)>::try_from_val(&h.env, &data).unwrap();
+    assert_eq!(ev_bot, bot_id);
+    assert_eq!(reason, symbol_short!("seller"));
+}
+
+#[test]
+fn reclaim_expired_event_carries_expired_reason() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+    let listing_id = h
+        .mkt
+        .list_bot(&seller, &bot_id, &100_0000000_i128, &h.token.address, &604_800_u64);
+    let expires_at = h.mkt.get_listing(&listing_id).expires_at;
+    h.env.ledger().with_mut(|li| li.timestamp = expires_at + 1);
+
+    h.mkt.reclaim_expired(&listing_id);
+
+    let events = h.env.events().all();
+    // reclaim_expired emits `cancel` (reason) then `reclaimed`.
+    let (_, topics, data) = events.get(events.len() - 2).unwrap();
+    let topic: Symbol = Symbol::try_from_val(&h.env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic, symbol_short!("cancel"));
+    let (ev_bot, reason): (u64, Symbol) = <(u64, Symbol)>::try_from_val(&h.env, &data).unwrap();
+    assert_eq!(ev_bot, bot_id);
+    assert_eq!(reason, symbol_short!("expired"));
+}
+
+#[test]
+fn admin_force_cancel_returns_bot_and_marks_reason() {
+    let h = setup();
+    h.env.mock_all_auths();
+    let seller = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+    let listing_id = h
+        .mkt
+        .list_bot(&seller, &bot_id, &100_0000000_i128, &h.token.address, &604_800_u64);
+
+    h.mkt.admin_force_cancel(&listing_id);
+    assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+    assert!(!h.mkt.get_listing(&listing_id).active);
+
+    let events = h.env.events().all();
+    let (_, topics, data) = events.last().unwrap();
+    let topic: Symbol = Symbol::try_from_val(&h.env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic, symbol_short!("cancel"));
+    let (ev_bot, reason): (u64, Symbol) = <(u64, Symbol)>::try_from_val(&h.env, &data).unwrap();
+    assert_eq!(ev_bot, bot_id);
+    assert_eq!(reason, symbol_short!("admin"));
+}
+
+#[test]
+fn admin_force_cancel_requires_admin_and_rejects_inactive() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+    let listing_id = h
+        .mkt
+        .list_bot(&seller, &bot_id, &100_0000000_i128, &h.token.address, &604_800_u64);
+
+    h.env.mock_auths(&[]);
+    assert!(h.mkt.try_admin_force_cancel(&listing_id).is_err());
+    assert!(h.mkt.get_listing(&listing_id).active);
+
+    h.env.mock_all_auths();
+    h.mkt.cancel_listing(&seller, &listing_id);
+    assert_eq!(
+        h.mkt.try_admin_force_cancel(&listing_id),
+        Err(Ok(MarketplaceError::ListingNotActive))
+    );
+    assert_eq!(
+        h.mkt.try_admin_force_cancel(&404_u64),
+        Err(Ok(MarketplaceError::ListingNotFound))
+    );
 }
 
 // ── #910: sale and listing events identify their currency ─────────────────
