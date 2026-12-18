@@ -114,16 +114,47 @@ export class Poller {
       contracts: contractIds.length,
     });
 
+    const totals = { fetched: 0, inserted: 0, skipped: 0 };
+    const ingestPage = (pageEvents: RawRpcEvent[]) => {
+      const res = this.ingest(pageEvents);
+      totals.fetched += pageEvents.length;
+      totals.inserted += res.inserted;
+      totals.skipped += res.skipped;
+    };
+
     const { events, latestLedger } = await this.rpc.getEvents({
       startLedger,
       contractIds,
       signal,
+      // Durable progress per page (#1445): insert and checkpoint as each page
+      // arrives, so a crash or restart mid-backfill resumes where it stopped
+      // instead of re-fetching everything, and memory stays at one page.
+      onPage: async (page) => {
+        // Shutdown arrived mid-backfill: stop before writing this page.
+        if (signal?.aborted) throw new Error("poll aborted by shutdown");
+        ingestPage(page.events);
+        this.checkpointPage(page.events);
+      },
     });
 
     // Shutdown arrived mid-cycle: drop the fetched batch so the checkpoint
     // stays put and the next start re-fetches it (#662, #1240).
     if (signal?.aborted) throw new Error("poll aborted by shutdown");
 
+    // Clients that do not stream pages return everything here.
+    if (events.length > 0) ingestPage(events);
+
+    if (latestLedger > 0) {
+      this.db.saveCheckpoint(latestLedger);
+    }
+
+    this.log("poll complete", { ...totals, latestLedger });
+
+    return { ...totals, latestLedger };
+  }
+
+  /** Decode and idempotently insert one batch of RPC events. */
+  private ingest(events: RawRpcEvent[]): { inserted: number; skipped: number } {
     const decoder = makeDecoder(this.config);
     const decoded: DecodedEvent[] = [];
     let skipped = 0;
@@ -147,19 +178,19 @@ export class Poller {
       }
     }
 
-    const inserted = this.db.insertEvents(decoded);
-    if (latestLedger > 0) {
-      this.db.saveCheckpoint(latestLedger);
-    }
+    return { inserted: this.db.insertEvents(decoded), skipped };
+  }
 
-    this.log("poll complete", {
-      fetched: events.length,
-      inserted,
-      skipped,
-      latestLedger,
-    });
-
-    return { fetched: events.length, inserted, skipped, latestLedger };
+  /**
+   * Advance the checkpoint after a mid-backfill page. A page can end part-way
+   * through a ledger, so only ledgers strictly before the page's last one are
+   * known complete; that ledger is re-fetched on resume and the idempotent
+   * insert drops the overlap. The checkpoint never moves backwards.
+   */
+  private checkpointPage(events: RawRpcEvent[]): void {
+    if (events.length === 0) return;
+    const safe = Math.max(...events.map((e) => e.ledger)) - 1;
+    if (safe > (this.db.getCheckpoint() ?? 0)) this.db.saveCheckpoint(safe);
   }
 
   async pollOnce(signal?: AbortSignal): Promise<PollResult> {

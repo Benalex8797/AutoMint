@@ -37,6 +37,12 @@ export interface RpcClient {
     limit?: number;
     /** Aborted on shutdown: pagination and retry backoff stop early. */
     signal?: AbortSignal;
+    /**
+     * Called with each page as it arrives (#1445). When given, pages are handed
+     * over instead of accumulated, so the returned `events` is empty and a
+     * backfill never holds more than one page in memory.
+     */
+    onPage?: (page: GetEventsResult) => void | Promise<void>;
   }): Promise<GetEventsResult>;
   /** Oldest ledger the node still retains (`getHealth`); `getEvents` rejects older start ledgers. */
   getOldestLedger(signal?: AbortSignal): Promise<number>;
@@ -136,8 +142,9 @@ export class SorobanRpcClient implements RpcClient {
     cursor?: string;
     limit?: number;
     signal?: AbortSignal;
+    onPage?: (page: GetEventsResult) => void | Promise<void>;
   }): Promise<GetEventsResult> {
-    const { startLedger, contractIds, cursor: initialCursor, signal } = opts;
+    const { startLedger, contractIds, cursor: initialCursor, signal, onPage } = opts;
     const limit = opts.limit ?? this.maxPage;
 
     const filters = [
@@ -166,8 +173,9 @@ export class SorobanRpcClient implements RpcClient {
 
       latestLedger = Math.max(latestLedger, Number(response.latestLedger ?? 0));
 
+      const pageEvents: RawRpcEvent[] = onPage ? [] : allEvents;
       for (const ev of response.events) {
-        allEvents.push({
+        pageEvents.push({
           id: ev.id,
           contractId: ev.contractId?.toString() ?? "",
           ledger: Number(ev.ledger),
@@ -178,6 +186,9 @@ export class SorobanRpcClient implements RpcClient {
           value: ev.value,
           inSuccessfulContractCall: ev.inSuccessfulContractCall,
         });
+      }
+      if (onPage) {
+        await onPage({ events: pageEvents, latestLedger: Number(response.latestLedger ?? 0) });
       }
       cursor = response.cursor || undefined;
     } while (cursor);

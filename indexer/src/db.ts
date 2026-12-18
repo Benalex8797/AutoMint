@@ -31,6 +31,9 @@ import { jsonStringify, toDecimal } from "./events.js";
 
 /** Aggregate key prefix for marketplace volume; the suffix is the currency. */
 const VOLUME_PREFIX = "marketplace_volume:";
+/** Marketplace events replayed per page during schema migrations (#1444). */
+const MARKETPLACE_REPLAY_PAGE_SIZE = 500;
+
 const MARKETPLACE_SCHEMA_KEY = "marketplace_schema";
 /**
  * Version of the marketplace derivation (listing state + per-currency volume).
@@ -319,31 +322,20 @@ export class IndexerDb {
       .get(MARKETPLACE_SCHEMA_KEY) as { value: string } | undefined;
     if (current?.value === MARKETPLACE_SCHEMA_VERSION) return;
 
-    const events = this.db
-      .prepare(
-        `SELECT event, topics_json, data_json, ledger
-         FROM events WHERE contract = 'marketplace' ORDER BY rowid`,
-      )
-      .all() as {
-      event: string;
-      topics_json: string;
-      data_json: string;
-      ledger: number;
-    }[];
-
     this.db.transaction(() => {
       this.db.prepare("DELETE FROM listings").run();
       this.db
         .prepare("DELETE FROM aggregates WHERE key GLOB 'marketplace_volume*'")
         .run();
-      for (const event of events) {
+      // Replayed page by page (#1444) so history never sits in memory at once.
+      this.forEachMarketplaceEvent((event) => {
         this.applyMarketplaceEvent({
           event: event.event,
           topics: JSON.parse(event.topics_json) as unknown[],
           data: JSON.parse(event.data_json) as unknown,
           ledger: event.ledger,
         });
-      }
+      });
       this.db
         .prepare(
           `INSERT INTO aggregates (key, value) VALUES (?, ?)
@@ -368,31 +360,55 @@ export class IndexerDb {
       return;
     }
 
-    const existingEvents = this.db
-      .prepare(
-        `SELECT event, topics_json, data_json, ledger
-         FROM events WHERE contract = 'marketplace' ORDER BY rowid`,
-      )
-      .all() as {
-      event: string;
-      topics_json: string;
-      data_json: string;
-      ledger: number;
-    }[];
-
     this.db.transaction(() => {
       this.db.exec("ALTER TABLE listings RENAME TO listings_legacy");
       this.db.exec(LISTINGS_SCHEMA);
       this.db.exec("DROP TABLE listings_legacy");
-      for (const event of existingEvents) {
+      this.forEachMarketplaceEvent((event) => {
         this.applyListingState({
           event: event.event,
           topics: JSON.parse(event.topics_json) as unknown[],
           data: JSON.parse(event.data_json) as unknown,
           ledger: event.ledger,
         });
-      }
+      });
     })();
+  }
+
+  /**
+   * Visit every stored marketplace event in insertion order without loading
+   * them all at once (#1444). better-sqlite3 refuses writes on the same
+   * connection while an `.iterate()` cursor is open, and callers write derived
+   * state as they replay, so this pages by `rowid` instead: each page is a
+   * bounded `.all()` and memory stays flat however long the history is.
+   */
+  private forEachMarketplaceEvent(
+    visit: (event: {
+      event: string;
+      topics_json: string;
+      data_json: string;
+      ledger: number;
+    }) => void,
+    pageSize = MARKETPLACE_REPLAY_PAGE_SIZE,
+  ): void {
+    const page = this.db.prepare(
+      `SELECT rowid AS rid, event, topics_json, data_json, ledger
+       FROM events WHERE contract = 'marketplace' AND rowid > ?
+       ORDER BY rowid LIMIT ?`,
+    );
+    let after = 0;
+    for (;;) {
+      const rows = page.all(after, pageSize) as {
+        rid: number;
+        event: string;
+        topics_json: string;
+        data_json: string;
+        ledger: number;
+      }[];
+      if (rows.length === 0) return;
+      for (const row of rows) visit(row);
+      after = rows[rows.length - 1].rid;
+    }
   }
 
   /**

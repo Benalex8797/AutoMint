@@ -106,6 +106,13 @@ export const POINTS_PER_AMT = Number(process.env.NEXT_PUBLIC_POINTS_PER_AMT) || 
 /** Leaderboard pagination limit. */
 export const LEADERBOARD_LIMIT = Number(process.env.NEXT_PUBLIC_LEADERBOARD_LIMIT) || 50;
 
+/**
+ * Most rows the registry serves (`LEADERBOARD_SIZE` in contracts/registry);
+ * the "Show more" button raises the limit to this (#1451). Kept in lockstep
+ * by the contractParity suite.
+ */
+export const LEADERBOARD_MAX_LIMIT = 100;
+
 /** Polling interval when waiting for a transaction to complete (ms). */
 export const POLL_INTERVAL_MS = Number(process.env.NEXT_PUBLIC_POLL_INTERVAL_MS) || 1000;
 
