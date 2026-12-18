@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { rpc } from "@stellar/stellar-sdk";
-import { isTransientError, SorobanRpcClient } from "../rpc.js";
+import { isTransientError, SorobanRpcClient, parseEventIndex } from "../rpc.js";
 
 /** An axios-style HTTP error: the status lives on `response.status`. */
 function httpError(status: number): Error {
@@ -71,5 +71,76 @@ describe("SorobanRpcClient.getEvents pagination retry (#1231)", () => {
     }
     expect(result.events.map((e) => e.eventIndex)).toEqual([1, 2]);
     expect(result.latestLedger).toBe(20);
+  });
+});
+
+describe("SorobanRpcClient.getOldestLedger (#1457)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("returns the oldest ledger from getHealth", async () => {
+    const getHealth = vi.spyOn(rpc.Server.prototype, "getHealth").mockResolvedValueOnce({
+      status: "healthy",
+      latestLedger: 1000,
+      oldestLedger: 500,
+      ledgerRetentionWindow: 500,
+    } as rpc.Api.GetHealthResponse);
+
+    const client = new SorobanRpcClient("https://rpc.invalid");
+    const oldest = await client.getOldestLedger();
+
+    expect(oldest).toBe(500);
+    expect(getHealth).toHaveBeenCalledOnce();
+  });
+
+  it("retries transient errors", async () => {
+    const getHealth = vi
+      .spyOn(rpc.Server.prototype, "getHealth")
+      .mockRejectedValueOnce(httpError(503))
+      .mockResolvedValueOnce({
+        status: "healthy",
+        latestLedger: 2000,
+        oldestLedger: 1500,
+        ledgerRetentionWindow: 500,
+      } as rpc.Api.GetHealthResponse);
+
+    const client = new SorobanRpcClient("https://rpc.invalid");
+    const oldest = await client.getOldestLedger();
+
+    expect(oldest).toBe(1500);
+    expect(getHealth).toHaveBeenCalledTimes(2);
+  });
+
+  it("respects abort signal", async () => {
+    const controller = new AbortController();
+    const getHealth = vi
+      .spyOn(rpc.Server.prototype, "getHealth")
+      .mockRejectedValue(httpError(503));
+
+    const client = new SorobanRpcClient("https://rpc.invalid");
+    const promise = client.getOldestLedger(controller.signal);
+
+    // Abort after first retry attempt
+    setTimeout(() => controller.abort(), 50);
+
+    await expect(promise).rejects.toThrow();
+    expect(getHealth).toHaveBeenCalled();
+  });
+});
+
+describe("parseEventIndex (#1457)", () => {
+  it("extracts the event index from a valid paging token", () => {
+    expect(parseEventIndex("0000000042949672960-0000000001")).toBe(1);
+    expect(parseEventIndex("0000000042949672960-0000000005")).toBe(5);
+    expect(parseEventIndex("0000000051539607552-0000000000")).toBe(0);
+  });
+
+  it("returns 0 for malformed tokens", () => {
+    expect(parseEventIndex("invalid")).toBe(0);
+    expect(parseEventIndex("")).toBe(0);
+    expect(parseEventIndex("123-abc")).toBe(0);
+  });
+
+  it("handles tokens with more than two segments", () => {
+    expect(parseEventIndex("a-b-c-42")).toBe(42);
   });
 });
