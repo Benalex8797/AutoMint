@@ -64,6 +64,8 @@ pub enum DataKey {
     Frozen(Address),
     ReentrancyGuard,
     Token,
+    AccrualPaused,
+    MaxAccrualWindow,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +140,9 @@ pub enum AccrualError {
     OverlappingClaim = 16,
     /// No administrator transfer is waiting to be accepted.
     NoPendingAdmin = 17,
+    Paused = 18,
+    ArithmeticOverflow = 19,
+    BatchTooLarge = 20,
 }
 
 /// Maximum number of users `freeze_batch` / `unfreeze_batch` accept in one
@@ -159,6 +164,8 @@ fn invoke_err_code(
         _ => 999,
     }
 }
+
+const DEFAULT_MAX_ACCRUAL_WINDOW: u64 = 30 * 24 * 60 * 60;
 
 const LEDGER_BUMP: u32 = automint_common::LEDGER_BUMP;
 const LEDGER_THRESHOLD: u32 = automint_common::LEDGER_THRESHOLD;
@@ -198,6 +205,25 @@ fn set_frozen(env: &Env, user: &Address, frozen: bool) {
     }
     env.events()
         .publish((symbol_short!("freeze"), user.clone()), frozen);
+}
+
+
+fn calculate_accrued_points(env: &Env, accrual: &UserAccrual, now: u64) -> Result<(u64, u64), AccrualError> {
+    let max_window: u64 = env.storage().instance().get(&DataKey::MaxAccrualWindow)
+        .unwrap_or(DEFAULT_MAX_ACCRUAL_WINDOW);
+    let elapsed = now.saturating_sub(accrual.last_claim_ts).min(max_window);
+    let numerator = (elapsed as u128).checked_mul(accrual.rate as u128)
+        .and_then(|value| value.checked_add(accrual.leftover as u128))
+        .ok_or(AccrualError::ArithmeticOverflow)?;
+    let pending = u64::try_from(numerator / 3600).map_err(|_| AccrualError::ArithmeticOverflow)?;
+    Ok((pending, (numerator % 3600) as u64))
+}
+
+fn require_accrual_unpaused(env: &Env) -> Result<(), AccrualError> {
+    if env.storage().instance().get(&DataKey::AccrualPaused).unwrap_or(false) {
+        return Err(AccrualError::Paused);
+    }
+    Ok(())
 }
 
 fn require_unfrozen(env: &Env, user: &Address) -> Result<(), AccrualError> {
@@ -381,6 +407,41 @@ impl AccrualContract {
         Ok(())
     }
 
+    /// Admin-only global claim pause. Read-only views remain available.
+    pub fn pause_accrual(env: Env) -> Result<(), AccrualError> {
+        require_admin(&env)?;
+        env.storage().instance().set(&DataKey::AccrualPaused, &true);
+        env.events().publish((symbol_short!("ac_pause"),), true);
+        Ok(())
+    }
+
+    pub fn unpause_accrual(env: Env) -> Result<(), AccrualError> {
+        require_admin(&env)?;
+        env.storage().instance().set(&DataKey::AccrualPaused, &false);
+        env.events().publish((symbol_short!("ac_pause"),), false);
+        Ok(())
+    }
+
+    pub fn accrual_paused(env: Env) -> bool {
+        env.storage().instance().get(&DataKey::AccrualPaused).unwrap_or(false)
+    }
+
+    /// Maximum seconds of aggregate accrual that may accumulate between settlements.
+    pub fn set_max_accrual_window(env: Env, seconds: u64) -> Result<(), AccrualError> {
+        require_admin(&env)?;
+        if seconds == 0 { return Err(AccrualError::InvalidConfig); }
+        let old = env.storage().instance().get(&DataKey::MaxAccrualWindow)
+            .unwrap_or(DEFAULT_MAX_ACCRUAL_WINDOW);
+        env.storage().instance().set(&DataKey::MaxAccrualWindow, &seconds);
+        env.events().publish((symbol_short!("max_win"),), (old, seconds));
+        Ok(())
+    }
+
+    pub fn max_accrual_window(env: Env) -> u64 {
+        env.storage().instance().get(&DataKey::MaxAccrualWindow)
+            .unwrap_or(DEFAULT_MAX_ACCRUAL_WINDOW)
+    }
+
     /// Admin-only: pause the token through this contract's contract auth.
     /// Needed because the accrual contract is the token admin in production.
     pub fn pause_token(env: Env) -> Result<(), AccrualError> {
@@ -528,14 +589,8 @@ impl AccrualContract {
             return Ok(0);
         };
         let now = env.ledger().timestamp();
-        let elapsed = now.saturating_sub(accrual.last_claim_ts);
-        // Include the sub-hour remainder from earlier syncs, otherwise a
-        // sequence of short intervals never settles a point (#909).
-        let numerator = elapsed
-            .saturating_mul(accrual.rate)
-            .saturating_add(accrual.leftover);
-        let settled = numerator / 3600;
-        accrual.leftover = numerator % 3600;
+        let (settled, leftover) = calculate_accrued_points(&env, &accrual, now)?;
+        accrual.leftover = leftover;
         accrual.carry_points = accrual.carry_points.saturating_add(settled);
         accrual.lifetime_points = accrual.lifetime_points.saturating_add(settled);
         accrual.last_claim_ts = now;
@@ -644,11 +699,8 @@ impl AccrualContract {
             .persistent()
             .get(&DataKey::UserAccrual(user))
             .ok_or(AccrualError::NotStarted)?;
-        let elapsed = env
-            .ledger()
-            .timestamp()
-            .saturating_sub(accrual.last_claim_ts) as u128;
-        Ok((elapsed.saturating_mul(accrual.rate as u128) + accrual.leftover as u128) / 3600)
+        let (pending, _) = calculate_accrued_points(&env, &accrual, env.ledger().timestamp())?;
+        Ok(pending as u128)
     }
 
     /// Seconds until the next AMT token will be earned. Returns 0 if the user
@@ -671,11 +723,7 @@ impl AccrualContract {
             return Ok(0);
         }
 
-        let elapsed = env
-            .ledger()
-            .timestamp()
-            .saturating_sub(accrual.last_claim_ts);
-        let pending = (elapsed.saturating_mul(accrual.rate) + accrual.leftover) / 3600;
+        let (pending, _) = calculate_accrued_points(&env, &accrual, env.ledger().timestamp())?;
         let total_points = accrual.carry_points.saturating_add(pending);
 
         let points_needed = config.points_per_amt.saturating_sub(total_points);
@@ -762,12 +810,7 @@ impl AccrualContract {
             else {
                 continue;
             };
-            let elapsed = now.saturating_sub(accrual.last_claim_ts);
-            let total_numerator = elapsed
-                .saturating_mul(accrual.rate)
-                .saturating_add(accrual.leftover);
-            let pending = total_numerator / 3600;
-            let leftover = total_numerator % 3600;
+            let (pending, leftover) = calculate_accrued_points(&env, &accrual, now)?;
             if pending == 0 {
                 continue;
             }
@@ -838,6 +881,7 @@ impl AccrualContract {
         // names are kept (underscored) for ABI/client compatibility.
         user.require_auth();
         require_unfrozen(&env, &user)?;
+        require_accrual_unpaused(&env)?;
         let token_contract: Address = env
             .storage()
             .instance()
@@ -863,12 +907,7 @@ impl AccrualContract {
             .ok_or(AccrualError::NotStarted)?;
 
         let current_ts = env.ledger().timestamp();
-        let elapsed = current_ts.saturating_sub(accrual.last_claim_ts);
-        let total_numerator = elapsed
-            .saturating_mul(accrual.rate)
-            .saturating_add(accrual.leftover);
-        let pending = total_numerator / 3600;
-        let leftover = total_numerator % 3600;
+        let (pending, leftover) = calculate_accrued_points(&env, &accrual, current_ts)?;
 
         let config: Config = env
             .storage()
@@ -1090,12 +1129,7 @@ impl AccrualContract {
             .get(&DataKey::UserAccrual(user.clone()))
             .ok_or(AccrualError::NotStarted)?;
         let current_ts = env.ledger().timestamp();
-        let elapsed = current_ts.saturating_sub(accrual.last_claim_ts);
-        let total_numerator = elapsed
-            .saturating_mul(accrual.rate)
-            .saturating_add(accrual.leftover);
-        let pending = total_numerator / 3600;
-        let leftover = total_numerator % 3600;
+        let (pending, leftover) = calculate_accrued_points(&env, &accrual, current_ts)?;
         if pending > 0 {
             RegistryClient::new(&env, &registry).add_points(&user, &pending);
         }
@@ -2747,4 +2781,52 @@ mod settle_tests {
         assert!(accrual.is_user_frozen(&user));
         assert_eq!(accrual.try_sync_rate(&user), Err(Ok(AccrualError::Frozen)));
     }
+    #[test]
+    fn global_pause_blocks_claims_but_keeps_read_views_available() {
+        let d = deploy_all(Env::default());
+        let accrual = AccrualContractClient::new(&d.env, &d.accrual_id);
+        let user = accruing_user(&d, "pause_read");
+        advance(&d.env, 3 * HOUR);
+        accrual.pause_accrual();
+        assert!(accrual.accrual_paused());
+        assert_eq!(accrual.try_claim(&user, &d.token_id, &d.registry_id), Err(Ok(AccrualError::Paused)));
+        assert_eq!(accrual.pending_points(&user), 3);
+        assert!(accrual.get_accrual_state(&user).is_some());
+        accrual.unpause_accrual();
+        assert_eq!(accrual.claim(&user, &d.token_id, &d.registry_id), 3);
+    }
+
+    #[test]
+    fn max_accrual_window_caps_dormant_user_rewards() {
+        let d = deploy_all(Env::default());
+        let accrual = AccrualContractClient::new(&d.env, &d.accrual_id);
+        let user = accruing_user(&d, "window_cap");
+        accrual.set_max_accrual_window(&(2 * HOUR));
+        advance(&d.env, 10 * HOUR);
+        assert_eq!(accrual.max_accrual_window(), 2 * HOUR);
+        assert_eq!(accrual.pending_points(&user), 2);
+        assert_eq!(accrual.claim(&user, &d.token_id, &d.registry_id), 2);
+    }
+
+    #[test]
+    fn maximum_ledger_gap_returns_arithmetic_overflow_instead_of_wrapping() {
+        let d = deploy_all(Env::default());
+        let accrual = AccrualContractClient::new(&d.env, &d.accrual_id);
+        let user = accruing_user(&d, "max_gap");
+        d.env.as_contract(&d.accrual_id, || {
+            let key = DataKey::UserAccrual(user.clone());
+            let mut state: UserAccrual = d.env.storage().persistent().get(&key).unwrap();
+            state.rate = u64::MAX;
+            d.env.storage().persistent().set(&key, &state);
+        });
+        d.env.ledger().with_mut(|ledger| {
+            ledger.sequence_number = u32::MAX;
+            ledger.timestamp = u64::MAX;
+        });
+        assert_eq!(
+            accrual.try_claim(&user, &d.token_id, &d.registry_id),
+            Err(Ok(AccrualError::ArithmeticOverflow))
+        );
+    }
+
 }
