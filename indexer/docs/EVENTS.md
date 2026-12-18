@@ -132,7 +132,7 @@ new admin — same event name, different contracts.
 | `listed` | `[seller: Address, listing_id: u64]` | `(bot_id: u64, price: i128, currency: Address)` | `list_bot()` |
 | `price_upd` | `[seller: Address, listing_id: u64]` | `(old_price: i128, new_price: i128)` | `update_price()` |
 | `sold` | `[seller: Address, buyer: Address]` | `(listing_id: u64, bot_id: u64, price: i128, currency: Address)` | `buy_bot()` |
-| `cancel` | `[seller: Address, listing_id: u64]` | `bot_id: u64` | `cancel_listing()` |
+| `cancel` | `[seller: Address, listing_id: u64]` | `(bot_id: u64, reason: Symbol)` | `cancel_listing()` (`"seller"`), `reclaim_expired()` (`"expired"`), `admin_force_cancel()` (`"admin"`) |
 | `reclaimed` | `[seller: Address, listing_id: u64]` | `bot_id: u64` | `reclaim_expired()` |
 | `deactive` | `[bot_id: u64]` | `listing_id: u64` | `on_bot_moved()` (bot transferred out of escrow) |
 | `offered` | `[buyer: Address, offer_id: u64]` | `(bot_id: u64, amount: i128, expires_at: u64)` | `make_offer()` |
@@ -141,6 +141,7 @@ new admin — same event name, different contracts.
 | `offer_dsm` | `[buyer: Address, offer_id: u64]` | `(bot_id: u64, amount: i128, caller: Address)` | `dismiss_offer()` |
 | `fees_wd` | `[admin: Address, to: Address]` | `(currency: Address, amount: i128, remaining: i128)` | `withdraw_fees()` |
 | `fee_bps_upd` | *(none)* | `(old_fee_bps: u32, new_fee_bps: u32)` | `set_fee_bps()` |
+| `fee_rcpt_upd` | *(none)* | `(old_recipient: Address, new_recipient: Address)` | `set_fee_recipient()` |
 | `min_price` | `[currency: Address]` | `(old_min_price: i128, new_min_price: i128)` | `set_min_price()` (old value is `0` when no override existed) |
 | `listing_cap_upd` | *(none)* | `new_cap: u32` | `set_listing_cap()` |
 | `bot_nft_upd` | *(none)* | `(old_nft: Address, new_nft: Address)` | `set_bot_nft()` |
