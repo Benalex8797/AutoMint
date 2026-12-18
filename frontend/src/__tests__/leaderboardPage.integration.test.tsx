@@ -155,3 +155,29 @@ describe("Leaderboard page season toggle (#371)", () => {
     expect(mockState.leaderboardCalls.at(-1)).toEqual([undefined, undefined]);
   });
 });
+
+// #1451
+describe("Leaderboard page row limit", () => {
+  beforeEach(() => {
+    mockState.season = 0;
+    mockState.leaderboardCalls = [];
+    mockState.profileCalls = [];
+    mockState.accrualCalls = [];
+  });
+
+  it("hides Show more when the board is shorter than the default limit", () => {
+    mockState.rows = [ROW];
+    render(<LeaderboardPage />);
+    expect(screen.queryByTestId("show-more")).not.toBeInTheDocument();
+  });
+
+  it("raises the limit to 100 when Show more is clicked", () => {
+    mockState.rows = Array.from({ length: 50 }, (_, i) => ({ ...ROW, address: `G${i}` }));
+    render(<LeaderboardPage />);
+
+    expect(mockState.leaderboardCalls.at(-1)?.[0]).toBeUndefined();
+    fireEvent.click(screen.getByTestId("show-more"));
+    expect(mockState.leaderboardCalls.at(-1)?.[0]).toBe(100);
+    expect(screen.queryByTestId("show-more")).not.toBeInTheDocument();
+  });
+});

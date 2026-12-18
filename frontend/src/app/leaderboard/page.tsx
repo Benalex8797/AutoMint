@@ -11,6 +11,7 @@ import { useProfiles } from "@/hooks/useProfiles";
 import { useWalletStore, selectPublicKey } from "@/store/walletStore";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { ErrorState } from "@/components/ui/ErrorState";
+import { LEADERBOARD_LIMIT, LEADERBOARD_MAX_LIMIT } from "@/lib/constants";
 
 // Code-split the table (framer-motion row animations) out of the route's
 // initial bundle — it's only needed once data has loaded.
@@ -27,6 +28,9 @@ export default function LeaderboardPage() {
   const activeSeason =
     selectedSeason !== null && seasonAvailable ? selectedSeason : undefined;
   const seasonView = activeSeason !== undefined;
+  // #1451 — start at the default limit; "Show more" raises it to the most the
+  // registry serves. `undefined` keeps the hook's own default.
+  const [showAll, setShowAll] = useState(false);
 
   const {
     data: leaderboardData,
@@ -35,7 +39,7 @@ export default function LeaderboardPage() {
     error,
     refetch,
     isRefetching,
-  } = useLeaderboard(undefined, activeSeason);
+  } = useLeaderboard(showAll ? LEADERBOARD_MAX_LIMIT : undefined, activeSeason);
   // Season rows carry their own display names; the all-time overlays
   // (lifetime accruals, batch profiles, personal pin) stay all-time only —
   // an empty address list keeps both batch queries disabled in season view.
@@ -185,6 +189,25 @@ export default function LeaderboardPage() {
           profiles={profiles}
         />
       )}
+
+      {/* #1451 — the registry serves up to LEADERBOARD_MAX_LIMIT rows. */}
+      {!isLoading &&
+        !isError &&
+        !showAll &&
+        leaderboardData &&
+        leaderboardData.length >= LEADERBOARD_LIMIT &&
+        LEADERBOARD_LIMIT < LEADERBOARD_MAX_LIMIT && (
+          <div className="mt-4 flex justify-center">
+            <button
+              type="button"
+              onClick={() => setShowAll(true)}
+              data-testid="show-more"
+              className="rounded-full border border-liner px-4 py-1.5 text-xs font-semibold text-muted transition-colors hover:text-text"
+            >
+              Show more
+            </button>
+          </div>
+        )}
     </div>
   );
 }

@@ -20,7 +20,15 @@ const deployArg = (flag: string): number => {
 };
 
 /** Frontend exports with an on-chain counterpart: [actual, expected]. */
+const registrySrc = read("contracts/registry/src/lib.rs");
+const registryConst = (name: string): number => {
+  const match = registrySrc.match(new RegExp(`pub const ${name}: u32 = (\\d+);`));
+  if (!match) throw new Error(`${name} not found in contracts/registry/src/lib.rs`);
+  return Number(match[1]);
+};
+
 const PARITY: Record<string, () => [unknown, unknown]> = {
+  "constants.LEADERBOARD_MAX_LIMIT": () => [constants.LEADERBOARD_MAX_LIMIT, registryConst("LEADERBOARD_SIZE")],
   "constants.POINTS_PER_AMT": () => [constants.POINTS_PER_AMT, deployArg("points_per_amt")],
   "format.XLM_DECIMALS": () => [format.XLM_DECIMALS, deployArg("decimal")],
   "format.STROOPS_PER_XLM": () => [format.STROOPS_PER_XLM, 10n ** BigInt(deployArg("decimal"))],
