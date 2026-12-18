@@ -56,6 +56,18 @@ impl BotTier {
         }
     }
 
+    /// The tier a bot of this tier upgrades into, or `None` for Diamond,
+    /// the highest tier (#1591).
+    pub fn next(self) -> Option<BotTier> {
+        match self {
+            BotTier::Basic => Some(BotTier::Bronze),
+            BotTier::Bronze => Some(BotTier::Silver),
+            BotTier::Silver => Some(BotTier::Gold),
+            BotTier::Gold => Some(BotTier::Diamond),
+            BotTier::Diamond => None,
+        }
+    }
+
     /// Points per hour a bot of this tier contributes to its owner's
     /// accrual rate.
     pub fn rate(self) -> u64 {
@@ -200,6 +212,10 @@ pub enum BotNFTError {
     NoPendingTierRate = 23,
     TimelockNotElapsed = 24,
     AccrualSyncFailed = 25,
+    /// `upgrade_bot` was called on a bot already at the highest tier (#1591).
+    MaxTierReached = 26,
+    /// `set_tier_cap` asked for more than the tier's hard supply ceiling (#1592).
+    CapAboveMaxSupply = 27,
 }
 
 const RATE_CHANGE_TIMELOCK_SECONDS: u64 = 48 * 60 * 60;
@@ -221,6 +237,8 @@ pub const TIER_PAGE_SIZE: u32 = 10;
 const MAX_DETAILED_BOTS: usize = 50;
 /// Maximum `limit` accepted by `get_bots_range` (#391).
 const MAX_RANGE_LIMIT: u32 = 100;
+/// Maximum `limit` accepted by `bots_of_owner` (#1590).
+pub const MAX_OWNER_PAGE_LIMIT: u32 = 50;
 
 /// Cross-contract addresses (registry, accrual) may be set once. Replacing an
 /// existing address requires an admin-opened migration, which is consumed by
@@ -436,7 +454,9 @@ impl BotNFTContract {
 
     /// Admin-only setter for the optional per-tier mint cap.
     ///
-    /// `cap == 0` removes the cap (minting becomes unlimited for that tier).
+    /// `cap == 0` removes the admin cap; the tier then falls back to its
+    /// hard ceiling (`MAX_TIER_SUPPLY` for paid tiers, none for Basic).
+    /// A cap above that hard ceiling fails with `CapAboveMaxSupply` (#1592).
     /// Attempting to set a cap *below* the current minted supply fails with
     /// `CapBelowSupply` to prevent retroactively breaking an active mint.
     pub fn set_tier_cap(env: Env, tier: BotTier, cap: u64) -> Result<(), BotNFTError> {
@@ -446,6 +466,12 @@ impl BotNFTContract {
             .get(&DataKey::Admin)
             .ok_or(BotNFTError::NotInitialized)?;
         admin.require_auth();
+
+        // A cap above the hard ceiling would never bind; reject it so the
+        // stored value always matches what `tier_max_supply` reports (#1592).
+        if cap > Self::hard_tier_cap(tier) {
+            return Err(BotNFTError::CapAboveMaxSupply);
+        }
 
         // Disallow setting a cap that is already exceeded by live supply
         // (except cap == 0, which means "remove cap").
@@ -473,22 +499,88 @@ impl BotNFTContract {
             .unwrap_or(0)
     }
 
-    /// Return the number of remaining mint slots for `tier`.
+    /// The maximum live supply `tier` may reach: the lower of the hard
+    /// ceiling (`MAX_TIER_SUPPLY` for every paid tier) and the admin cap
+    /// from `set_tier_cap`, when one is set. `u64::MAX` means uncapped,
+    /// which only Basic can be, and only while no admin cap is set (#1592).
+    pub fn tier_max_supply(env: Env, tier: BotTier) -> u64 {
+        Self::effective_tier_cap(&env, tier)
+    }
+
+    /// Return the number of remaining mint slots for `tier`, measured
+    /// against `tier_max_supply`, so the hard ceiling counts even when no
+    /// admin cap is set (#1592). Burning a bot frees its slot again.
     ///
-    /// If the tier is uncapped (cap == 0) `u64::MAX` is returned as a
-    /// sentinel so callers can display "∞".
+    /// If the tier is uncapped `u64::MAX` is returned as a sentinel so
+    /// callers can display "∞".
     /// Frontend display: `if remaining == u64::MAX { "∞" } else { remaining.to_string() }`
     pub fn tier_remaining(env: Env, tier: BotTier) -> u64 {
-        let cap: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TierCap(tier))
-            .unwrap_or(0);
-        if cap == 0 {
+        let cap = Self::effective_tier_cap(&env, tier);
+        if cap == u64::MAX {
             return u64::MAX; // uncapped sentinel
         }
-        let supply = Self::read_tier_supply(&env, tier);
-        cap.saturating_sub(supply)
+        cap.saturating_sub(Self::read_tier_supply(&env, tier))
+    }
+
+    /// Hard per-tier ceiling: `MAX_TIER_SUPPLY` for paid tiers. Basic is
+    /// exempt so the free onboarding mint is never blocked by a global cap.
+    fn hard_tier_cap(tier: BotTier) -> u64 {
+        if tier == BotTier::Basic {
+            u64::MAX
+        } else {
+            MAX_TIER_SUPPLY
+        }
+    }
+
+    /// Admin cap for `tier`, 0 when unset.
+    fn admin_tier_cap(env: &Env, tier: BotTier) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TierCap(tier))
+            .unwrap_or(0)
+    }
+
+    /// The binding cap for `tier`: min(hard ceiling, admin cap if set).
+    fn effective_tier_cap(env: &Env, tier: BotTier) -> u64 {
+        let hard = Self::hard_tier_cap(tier);
+        match Self::admin_tier_cap(env, tier) {
+            0 => hard,
+            cap => cap.min(hard),
+        }
+    }
+
+    /// Take one supply slot in `tier`, enforcing both caps, and persist the
+    /// new tier supply. `SupplyCapExceeded` for the hard ceiling,
+    /// `TierSoldOut` for the admin cap. Used by mint and upgrade (#1592).
+    fn take_tier_slot(env: &Env, tier: BotTier) -> Result<(), BotNFTError> {
+        let supply = Self::read_tier_supply(env, tier).saturating_add(1);
+        if supply > Self::hard_tier_cap(tier) {
+            return Err(BotNFTError::SupplyCapExceeded);
+        }
+        let admin_cap = Self::admin_tier_cap(env, tier);
+        if admin_cap > 0 && supply > admin_cap {
+            return Err(BotNFTError::TierSoldOut);
+        }
+        Self::write_tier_supply(env, tier, supply);
+        Ok(())
+    }
+
+    /// Give one supply slot in `tier` back (burn, or the old tier of an
+    /// upgrade).
+    fn release_tier_slot(env: &Env, tier: BotTier) {
+        let supply = Self::read_tier_supply(env, tier).saturating_sub(1);
+        Self::write_tier_supply(env, tier, supply);
+    }
+
+    fn write_tier_supply(env: &Env, tier: BotTier, supply: u64) {
+        env.storage()
+            .persistent()
+            .set(&DataKey::TierSupply(tier), &supply);
+        env.storage().persistent().extend_ttl(
+            &DataKey::TierSupply(tier),
+            LEDGER_THRESHOLD,
+            LEDGER_BUMP,
+        );
     }
 
     /// Mint one free Basic bot to `owner`. Each account may claim at most
@@ -647,30 +739,13 @@ impl BotNFTContract {
             bonus_bps,
         };
 
-        // Enforce hard-coded per-tier supply cap (MAX_TIER_SUPPLY).
-        let supply = Self::read_tier_supply(env, tier).saturating_add(1);
-        if tier != BotTier::Basic && supply > MAX_TIER_SUPPLY {
-            return Err(BotNFTError::SupplyCapExceeded);
-        }
+        // Enforce the hard ceiling and the optional admin cap (#385, #1592).
+        Self::take_tier_slot(env, tier)?;
 
-        // Enforce optional admin-configurable per-tier cap (#385).
-        // A stored cap of 0 (or absent) means uncapped.
-        let opt_cap: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TierCap(tier))
-            .unwrap_or(0);
-        if opt_cap > 0 && supply > opt_cap {
-            return Err(BotNFTError::TierSoldOut);
-        }
-        env.storage()
-            .persistent()
-            .set(&DataKey::TierSupply(tier), &supply);
-        env.storage().persistent().extend_ttl(
-            &DataKey::TierSupply(tier),
-            LEDGER_THRESHOLD,
-            LEDGER_BUMP,
-        );
+        // Total supply is maintained on mint/burn (#384); burn already
+        // decremented it, so mint must increment it.
+        let total = Self::total_supply(env.clone()).saturating_add(1);
+        env.storage().instance().set(&DataKey::Supply, &total);
 
         env.storage()
             .persistent()
@@ -984,6 +1059,14 @@ impl BotNFTContract {
     /// Burn a bot, removing it from storage, decrementing tier supply,
     /// removing it from owner's bot list and tier index, and decrementing the owner's
     /// count in the registry contract (#398).
+    ///
+    /// Pending accrual is settled before the bot stops counting (#1589):
+    /// accrual's `sync_rate_from_bot_nft` credits everything earned at the
+    /// owner's old rate (this bot included) up to now, then switches to the
+    /// new rate. Unlike the best-effort sync on mint/transfer, a failed
+    /// settlement fails the burn with `AccrualSyncFailed`, so a bot can never
+    /// be destroyed while its accrual is still counted or left unsettled.
+    /// The freed tier-supply slot can be minted again.
     pub fn burn(env: Env, bot_id: u64, owner: Address) -> Result<(), BotNFTError> {
         owner.require_auth();
         let bot: BotNFT = Self::get_bot(env.clone(), bot_id)?;
@@ -992,15 +1075,7 @@ impl BotNFTContract {
             return Err(BotNFTError::NotOwner);
         }
 
-        let supply = Self::read_tier_supply(&env, bot.tier);
-        env.storage()
-            .persistent()
-            .set(&DataKey::TierSupply(bot.tier), &supply.saturating_sub(1));
-        env.storage().persistent().extend_ttl(
-            &DataKey::TierSupply(bot.tier),
-            LEDGER_THRESHOLD,
-            LEDGER_BUMP,
-        );
+        Self::release_tier_slot(&env, bot.tier);
 
         // Decrement total supply (issue #384)
         let total = Self::total_supply(env.clone()).saturating_sub(1);
@@ -1016,7 +1091,9 @@ impl BotNFTContract {
             .persistent()
             .remove(&DataKey::Approval(bot_id));
 
-        Self::sync_rate(&env, &owner);
+        // Settle at the old rate and drop to the new one; any failure
+        // reverts the whole burn (#1589).
+        Self::sync_accrual_rate(&env, &owner)?;
 
         env.storage()
             .instance()
@@ -1025,6 +1102,83 @@ impl BotNFTContract {
         env.events()
             .publish((symbol_short!("burn"), owner), (bot_id, bot.tier));
         Ok(())
+    }
+
+    /// Upgrade `bot_id` to the next tier (Basic → Bronze → Silver → Gold →
+    /// Diamond) for the price difference between the two tiers, paid in the
+    /// configured payment token (AMT), instead of buying a new bot (#1591).
+    ///
+    /// The bot keeps its id, owner, nickname, minter, mint time and rolled
+    /// traits; only its tier, and with it the base accrual rate, changes.
+    /// The new tier's supply cap is enforced and the old tier's slot is
+    /// released. Pending accrual is settled at the old rate before the new
+    /// rate applies, and a failed settlement fails the upgrade.
+    ///
+    /// Auth: `owner.require_auth()`; only the current owner may upgrade, so
+    /// a bot escrowed in a marketplace listing cannot be upgraded.
+    ///
+    /// Errors: `NotInitialized`, `BotNotFound`, `NotOwner`,
+    /// `MaxTierReached` for a Diamond bot, `SupplyCapExceeded` /
+    /// `TierSoldOut` when the next tier is full, `AccrualSyncFailed`, and a
+    /// token transfer failure on insufficient balance. Returns the new tier.
+    pub fn upgrade_bot(env: Env, bot_id: u64, owner: Address) -> Result<BotTier, BotNFTError> {
+        if !env.storage().instance().has(&DataKey::Initialized) {
+            return Err(BotNFTError::NotInitialized);
+        }
+        owner.require_auth();
+        let bot: BotNFT = Self::get_bot(env.clone(), bot_id)?;
+        if bot.owner != owner {
+            return Err(BotNFTError::NotOwner);
+        }
+        let old_tier = bot.tier;
+        let new_tier = old_tier.next().ok_or(BotNFTError::MaxTierReached)?;
+
+        // Capacity in the new tier first, so a sold-out tier fails before
+        // any payment is taken.
+        Self::take_tier_slot(&env, new_tier)?;
+        Self::release_tier_slot(&env, old_tier);
+
+        let cost = new_tier.price().saturating_sub(old_tier.price());
+        if cost > 0 {
+            let token = Self::payment_token(env.clone())?;
+            token::Client::new(&env, &token).transfer(
+                &owner,
+                &env.current_contract_address(),
+                &cost,
+            );
+        }
+
+        let stored = StoredBotNFT {
+            id: bot.id,
+            tier: new_tier,
+            owner: bot.owner,
+            minter: bot.minter,
+            minted_at: bot.minted_at,
+            nickname: bot.nickname,
+            variant: bot.variant,
+            bonus_bps: bot.bonus_bps,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::Bot(bot_id), &stored);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Bot(bot_id), LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        Self::remove_bot_from_tier_index(&env, old_tier, bot_id);
+        Self::add_bot_to_tier_index(&env, new_tier, bot_id);
+
+        // Settle at the old rate, then switch to the upgraded rate.
+        Self::sync_accrual_rate(&env, &owner)?;
+
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+        env.events().publish(
+            (symbol_short!("upgrade"), owner),
+            (bot_id, old_tier, new_tier, cost),
+        );
+        Ok(new_tier)
     }
 
     /// Permissionlessly refresh the persistent storage TTL of a single bot (#397).
@@ -1349,6 +1503,37 @@ impl BotNFTContract {
             }
         }
         bots
+    }
+
+    /// Number of bots `user` owns; the total to page through with
+    /// `bots_of_owner` (#1590).
+    pub fn balance_of(env: Env, user: Address) -> u32 {
+        Self::get_user_bots(env, user).len()
+    }
+
+    /// One page of the bot ids `user` owns, in ownership order: up to
+    /// `limit` ids starting at position `start` (0-based) of the owner's
+    /// list. A `start` at or past the end returns an empty page. `limit`
+    /// above `MAX_OWNER_PAGE_LIMIT` (50) fails with `RangeLimitExceeded`,
+    /// so one call has a bounded cost however many bots the owner holds
+    /// (#1590). Page with `start += limit` until fewer than `limit` ids
+    /// come back, or until `start >= balance_of(user)`.
+    pub fn bots_of_owner(
+        env: Env,
+        user: Address,
+        start: u32,
+        limit: u32,
+    ) -> Result<Vec<u64>, BotNFTError> {
+        if limit > MAX_OWNER_PAGE_LIMIT {
+            return Err(BotNFTError::RangeLimitExceeded);
+        }
+        let ids = Self::get_user_bots(env.clone(), user);
+        let len = ids.len();
+        if start >= len || limit == 0 {
+            return Ok(Vec::new(&env));
+        }
+        let end = start.saturating_add(limit).min(len);
+        Ok(ids.slice(start..end))
     }
 
     /// Sum of the effective accrual rates (tier base + rarity bonus) of
@@ -1776,16 +1961,17 @@ mod test {
     #[test]
     fn test_admin_mint_batch_respects_supply_cap() {
         let (env, _admin, _registry, _token, client) = setup();
+        // Basic is exempt from the hard cap (b7d8f7b); use a paid tier.
         for _ in 0..MAX_TIER_SUPPLY {
-            client.admin_mint(&Address::generate(&env), &BotTier::Basic);
+            client.admin_mint(&Address::generate(&env), &BotTier::Bronze);
         }
         let mut recipients = Vec::new(&env);
         for _ in 0..2 {
-            recipients.push_back((Address::generate(&env), BotTier::Basic));
+            recipients.push_back((Address::generate(&env), BotTier::Bronze));
         }
         assert!(client.try_admin_mint_batch(&recipients).is_err());
         assert!(client
-            .try_admin_mint(&Address::generate(&env), &BotTier::Basic)
+            .try_admin_mint(&Address::generate(&env), &BotTier::Bronze)
             .is_err());
     }
 
@@ -2785,7 +2971,7 @@ mod test {
 #[cfg(test)]
 mod auth_tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, MockAuth, MockAuthInvoke};
+    use soroban_sdk::testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke};
     use soroban_sdk::{Env, IntoVal};
 
     fn setup_registry(env: &Env) -> Address {
@@ -3556,5 +3742,312 @@ mod approval_tests {
         let (env, _admin, _registry, _token, client) = setup();
         let owner = Address::generate(&env);
         assert!(client.is_approved_for_all(&owner, &owner));
+    }
+}
+
+// ── #1589–#1592: burn settlement, owner pagination, tier upgrade, caps ────
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::test::fund_user;
+    use super::*;
+    use automint_testutils::{deploy_all, register_user, Deployment};
+    use automint_testutils::advance_ledger;
+    use soroban_sdk::testutils::Address as _;
+
+    const HOUR: u64 = 3600;
+
+    fn setup() -> (Deployment<'static>, BotNFTContractClient<'static>) {
+        let d = deploy_all(Env::default());
+        let client = BotNFTContractClient::new(&d.env, &d.bot_nft_id);
+        (d, client)
+    }
+
+    /// Start accruing for a registered user. `deploy_all` already wires
+    /// accrual into bot_nft (accrual's `initialize` registers itself).
+    fn wire_accrual(d: &Deployment<'static>, client: &BotNFTContractClient<'static>, user: &Address) {
+        assert!(client.get_user_total_rate(user) > 0);
+        d.accrual.start_accrual(user);
+    }
+
+    /// `advance_ledger` moves ~5s per ledger.
+    fn advance(env: &Env, secs: u64) {
+        advance_ledger(env, (secs / 5) as u32);
+    }
+
+    // ── #1589 burn ───────────────────────────────────────────────────────
+
+    #[test]
+    fn burn_settles_pending_accrual_at_the_old_rate_first() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        register_user(env, &d.registry_id, &alice, "alice");
+        let gold = client.admin_mint(&alice, &BotTier::Gold);
+        wire_accrual(&d, &client, &alice);
+        let gold_rate = client.get_bot(&gold).accrual_rate;
+        assert_eq!(d.accrual.get_accrual_state(&alice).unwrap().rate, gold_rate);
+
+        advance(env, 3 * HOUR);
+        let pending = d.accrual.pending_points(&alice);
+        assert!(pending > 0);
+
+        client.burn(&gold, &alice);
+
+        let state = d.accrual.get_accrual_state(&alice).unwrap();
+        assert_eq!(state.carry_points as u128, pending);
+        assert_eq!(state.rate, 0);
+        assert_eq!(state.last_claim_ts, env.ledger().timestamp());
+        // Nothing further accrues for the destroyed bot.
+        advance(env, 5 * HOUR);
+        assert_eq!(d.accrual.pending_points(&alice), 0);
+    }
+
+    #[test]
+    fn burn_updates_tier_and_total_supply_and_frees_the_slot() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        let a = client.admin_mint(&alice, &BotTier::Silver);
+        client.admin_mint(&alice, &BotTier::Silver);
+        assert_eq!(client.tier_supply(&BotTier::Silver), 2);
+        assert_eq!(client.total_supply(), 2);
+
+        client.set_tier_cap(&BotTier::Silver, &2);
+        assert_eq!(client.tier_remaining(&BotTier::Silver), 0);
+
+        client.burn(&a, &alice);
+        assert_eq!(client.tier_supply(&BotTier::Silver), 1);
+        assert_eq!(client.total_supply(), 1);
+        assert_eq!(client.tier_remaining(&BotTier::Silver), 1);
+        assert_eq!(client.balance_of(&alice), 1);
+        client.admin_mint(&alice, &BotTier::Silver);
+    }
+
+    #[test]
+    fn burn_fails_whole_when_accrual_cannot_settle() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        register_user(env, &d.registry_id, &alice, "alice");
+        let id = client.admin_mint(&alice, &BotTier::Bronze);
+        wire_accrual(&d, &client, &alice);
+        // A frozen user cannot be settled, so the burn must not go through.
+        let mut users = Vec::new(env);
+        users.push_back(alice.clone());
+        d.accrual.freeze_batch(&users);
+
+        assert_eq!(client.try_burn(&id, &alice), Err(Ok(BotNFTError::AccrualSyncFailed)));
+        assert_eq!(client.get_bot(&id).owner, alice);
+        assert_eq!(client.tier_supply(&BotTier::Bronze), 1);
+    }
+
+    // ── #1590 bots_of_owner ──────────────────────────────────────────────
+
+    #[test]
+    fn bots_of_owner_pages_through_the_owners_bots() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        let mut minted = std::vec::Vec::new();
+        for _ in 0..7 {
+            minted.push(client.admin_mint(&alice, &BotTier::Basic));
+        }
+        assert_eq!(client.balance_of(&alice), 7);
+
+        let mut seen = std::vec::Vec::new();
+        let mut start = 0u32;
+        loop {
+            let page = client.bots_of_owner(&alice, &start, &3);
+            seen.extend(page.iter());
+            if page.len() < 3 {
+                break;
+            }
+            start += 3;
+        }
+        assert_eq!(seen, minted);
+    }
+
+    #[test]
+    fn bots_of_owner_bounds() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        client.admin_mint(&alice, &BotTier::Basic);
+
+        assert_eq!(client.bots_of_owner(&alice, &1, &10).len(), 0);
+        assert_eq!(client.bots_of_owner(&alice, &u32::MAX, &10).len(), 0);
+        assert_eq!(client.bots_of_owner(&alice, &0, &0).len(), 0);
+        assert_eq!(
+            client.bots_of_owner(&alice, &0, &MAX_OWNER_PAGE_LIMIT).len(),
+            1
+        );
+        assert_eq!(
+            client.try_bots_of_owner(&alice, &0, &(MAX_OWNER_PAGE_LIMIT + 1)),
+            Err(Ok(BotNFTError::RangeLimitExceeded))
+        );
+        let nobody = Address::generate(env);
+        assert_eq!(client.bots_of_owner(&nobody, &0, &10).len(), 0);
+        assert_eq!(client.balance_of(&nobody), 0);
+    }
+
+    // ── #1591 upgrade_bot ────────────────────────────────────────────────
+
+    #[test]
+    fn upgrade_charges_the_price_difference_and_keeps_identity() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        register_user(env, &d.registry_id, &alice, "alice");
+        let funds = BotTier::Gold.price();
+        fund_user(env, &d.token_id, &alice, funds);
+        let id = client.mint_tier(&alice, &BotTier::Bronze);
+        let before = client.get_bot(&id);
+        client.rename_bot(&id, &String::from_str(env, "sparky"));
+
+        assert_eq!(client.upgrade_bot(&id, &alice), BotTier::Silver);
+
+        let after = client.get_bot(&id);
+        assert_eq!(after.tier, BotTier::Silver);
+        assert_eq!(after.owner, alice);
+        assert_eq!(after.variant, before.variant);
+        assert_eq!(after.bonus_bps, before.bonus_bps);
+        assert_eq!(after.minted_at, before.minted_at);
+        assert_eq!(after.nickname, Some(String::from_str(env, "sparky")));
+        let base = BotTier::Silver.rate();
+        assert_eq!(after.accrual_rate, base + base * after.bonus_bps as u64 / 10000);
+
+        let paid = BotTier::Bronze.price() + (BotTier::Silver.price() - BotTier::Bronze.price());
+        assert_eq!(d.token.balance(&alice), funds - paid);
+        assert_eq!(client.treasury_balance(&d.token_id), paid);
+
+        assert_eq!(client.tier_supply(&BotTier::Bronze), 0);
+        assert_eq!(client.tier_supply(&BotTier::Silver), 1);
+        assert_eq!(client.total_supply(), 1);
+        assert_eq!(client.get_bots_by_tier(&BotTier::Bronze, &0).len(), 0);
+        assert_eq!(client.get_bots_by_tier(&BotTier::Silver, &0).get(0), Some(id));
+    }
+
+    #[test]
+    fn upgrade_settles_accrual_at_the_old_rate_then_uses_the_new_one() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        register_user(env, &d.registry_id, &alice, "alice");
+        fund_user(env, &d.token_id, &alice, BotTier::Diamond.price());
+        let id = client.admin_mint(&alice, &BotTier::Gold);
+        wire_accrual(&d, &client, &alice);
+
+        advance(env, 2 * HOUR);
+        let pending = d.accrual.pending_points(&alice);
+        client.upgrade_bot(&id, &alice);
+
+        let state = d.accrual.get_accrual_state(&alice).unwrap();
+        assert_eq!(state.carry_points as u128, pending);
+        assert_eq!(state.rate, client.get_bot(&id).accrual_rate);
+        assert_eq!(state.rate, client.get_user_total_rate(&alice));
+    }
+
+    #[test]
+    fn upgrade_rejects_diamond_non_owner_and_unfunded() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        let bob = Address::generate(env);
+        let diamond = client.admin_mint(&alice, &BotTier::Diamond);
+        assert_eq!(
+            client.try_upgrade_bot(&diamond, &alice),
+            Err(Ok(BotNFTError::MaxTierReached))
+        );
+
+        let basic = client.admin_mint(&alice, &BotTier::Basic);
+        assert_eq!(
+            client.try_upgrade_bot(&basic, &bob),
+            Err(Ok(BotNFTError::NotOwner))
+        );
+        assert_eq!(
+            client.try_upgrade_bot(&999, &alice),
+            Err(Ok(BotNFTError::BotNotFound))
+        );
+        // No AMT: the token transfer fails and nothing changes.
+        assert!(client.try_upgrade_bot(&basic, &alice).is_err());
+        assert_eq!(client.get_bot(&basic).tier, BotTier::Basic);
+        assert_eq!(client.tier_supply(&BotTier::Bronze), 0);
+    }
+
+    #[test]
+    fn upgrade_respects_the_next_tiers_cap_before_charging() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        fund_user(env, &d.token_id, &alice, BotTier::Silver.price());
+        client.admin_mint(&alice, &BotTier::Silver);
+        client.set_tier_cap(&BotTier::Silver, &1);
+        let bronze = client.admin_mint(&alice, &BotTier::Bronze);
+
+        assert_eq!(
+            client.try_upgrade_bot(&bronze, &alice),
+            Err(Ok(BotNFTError::TierSoldOut))
+        );
+        assert_eq!(d.token.balance(&alice), BotTier::Silver.price());
+        assert_eq!(client.get_bot(&bronze).tier, BotTier::Bronze);
+    }
+
+    // ── #1592 per-tier supply caps ───────────────────────────────────────
+
+    #[test]
+    fn every_paid_tier_has_a_hard_max_supply() {
+        let (d, client) = setup();
+        let env = &d.env;
+        for tier in [BotTier::Bronze, BotTier::Silver, BotTier::Gold, BotTier::Diamond] {
+            assert_eq!(client.tier_max_supply(&tier), MAX_TIER_SUPPLY);
+            // No admin cap set: remaining still reflects the hard ceiling.
+            assert_eq!(client.tier_remaining(&tier), MAX_TIER_SUPPLY);
+        }
+        // Basic stays uncapped by default so the free mint is never blocked.
+        assert_eq!(client.tier_max_supply(&BotTier::Basic), u64::MAX);
+        assert_eq!(client.tier_remaining(&BotTier::Basic), u64::MAX);
+
+        let alice = Address::generate(env);
+        client.admin_mint(&alice, &BotTier::Gold);
+        assert_eq!(client.tier_remaining(&BotTier::Gold), MAX_TIER_SUPPLY - 1);
+    }
+
+    #[test]
+    fn hard_cap_is_enforced_at_mint() {
+        let (d, client) = setup();
+        let env = &d.env;
+        let alice = Address::generate(env);
+        for _ in 0..MAX_TIER_SUPPLY {
+            client.admin_mint(&alice, &BotTier::Diamond);
+        }
+        assert_eq!(client.tier_remaining(&BotTier::Diamond), 0);
+        assert_eq!(
+            client.try_admin_mint(&alice, &BotTier::Diamond),
+            Err(Ok(BotNFTError::SupplyCapExceeded))
+        );
+    }
+
+    #[test]
+    fn admin_cap_lowers_max_supply_and_cannot_exceed_the_hard_cap() {
+        let (d, client) = setup();
+        let env = &d.env;
+        client.set_tier_cap(&BotTier::Gold, &3);
+        assert_eq!(client.tier_max_supply(&BotTier::Gold), 3);
+        assert_eq!(client.tier_remaining(&BotTier::Gold), 3);
+
+        assert_eq!(
+            client.try_set_tier_cap(&BotTier::Gold, &(MAX_TIER_SUPPLY + 1)),
+            Err(Ok(BotNFTError::CapAboveMaxSupply))
+        );
+        client.set_tier_cap(&BotTier::Gold, &MAX_TIER_SUPPLY);
+        client.set_tier_cap(&BotTier::Gold, &0);
+        assert_eq!(client.tier_max_supply(&BotTier::Gold), MAX_TIER_SUPPLY);
+
+        // Basic can be capped by the admin, to any value.
+        client.set_tier_cap(&BotTier::Basic, &1000);
+        assert_eq!(client.tier_max_supply(&BotTier::Basic), 1000);
+        let alice = Address::generate(env);
+        client.admin_mint(&alice, &BotTier::Basic);
+        assert_eq!(client.tier_remaining(&BotTier::Basic), 999);
     }
 }
