@@ -27,6 +27,7 @@ pub trait RegistryInterface {
     fn is_registered(env: Env, user: Address) -> bool;
     fn add_points(env: Env, user: Address, points: u64);
     fn add_claimed_amt(env: Env, user: Address, amount: i128);
+    fn get_referrer(env: Env, user: Address) -> Option<Address>;
 }
 
 /// The token entry points accrual calls; see `RegistryInterface`.
@@ -66,6 +67,15 @@ pub enum DataKey {
     Token,
     AccrualPaused,
     MaxAccrualWindow,
+    /// Points credited to a referrer per referred user's first reward
+    /// (#1574). Absent = 0 (referral bonus disabled).
+    ReferralBonus,
+    /// Referral bonus points owed to a referrer, folded into their carry on
+    /// their next `claim` (#1574).
+    ReferralCredit(Address),
+    /// Set once a user's first reward has been processed for the referral
+    /// bonus, so a referrer is paid at most once per referred user (#1574).
+    ReferralPaid(Address),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +158,69 @@ pub enum AccrualError {
 /// Maximum number of users `freeze_batch` / `unfreeze_batch` accept in one
 /// call (#1565), so a single admin call stays within the resource budget.
 pub const MAX_FREEZE_BATCH: u32 = 50;
+
+/// Upper bound for the configurable referral bonus (#1574), and for the
+/// referral credit folded into a single claim, so one claim never exceeds the
+/// registry's per-call points sanity bound.
+pub const MAX_REFERRAL_BONUS: u64 = 1_000_000;
+
+/// Take up to [`MAX_REFERRAL_BONUS`] points of referral credit owed to
+/// `user`, leaving any remainder for a later claim (#1574).
+fn take_referral_credit(env: &Env, user: &Address) -> u64 {
+    let key = DataKey::ReferralCredit(user.clone());
+    let owed: u64 = env.storage().persistent().get(&key).unwrap_or(0);
+    if owed == 0 {
+        return 0;
+    }
+    let taken = owed.min(MAX_REFERRAL_BONUS);
+    let rest = owed - taken;
+    if rest == 0 {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, &rest);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
+    }
+    taken
+}
+
+/// On `user`'s first reward, credit their referrer (if any) the configured
+/// referral bonus (#1574). Runs at most once per user; a failed registry
+/// lookup never blocks the claim.
+fn pay_referral_bonus(env: &Env, registry: &Address, user: &Address) {
+    let paid_key = DataKey::ReferralPaid(user.clone());
+    if env.storage().persistent().has(&paid_key) {
+        return;
+    }
+    env.storage().persistent().set(&paid_key, &true);
+    env.storage()
+        .persistent()
+        .extend_ttl(&paid_key, LEDGER_THRESHOLD, LEDGER_BUMP);
+
+    let bonus: u64 = env
+        .storage()
+        .instance()
+        .get(&DataKey::ReferralBonus)
+        .unwrap_or(0);
+    if bonus == 0 {
+        return;
+    }
+    let referrer = match RegistryClient::new(env, registry).try_get_referrer(user) {
+        Ok(Ok(Some(r))) => r,
+        _ => return,
+    };
+    let credit_key = DataKey::ReferralCredit(referrer.clone());
+    let owed: u64 = env.storage().persistent().get(&credit_key).unwrap_or(0);
+    env.storage()
+        .persistent()
+        .set(&credit_key, &owed.saturating_add(bonus));
+    env.storage()
+        .persistent()
+        .extend_ttl(&credit_key, LEDGER_THRESHOLD, LEDGER_BUMP);
+    env.events()
+        .publish((symbol_short!("ref_bonus"), referrer), (user.clone(), bonus));
+}
 
 /// Error code carried by a failed cross-contract call: `0` on success, the
 /// callee's `#[contracterror]` discriminant on a typed failure, `999` when the
@@ -907,7 +980,10 @@ impl AccrualContract {
             .ok_or(AccrualError::NotStarted)?;
 
         let current_ts = env.ledger().timestamp();
-        let (pending, leftover) = calculate_accrued_points(&env, &accrual, current_ts)?;
+        let (earned, leftover) = calculate_accrued_points(&env, &accrual, current_ts)?;
+        // #1574: referral bonus points this user earned as a referrer are
+        // settled alongside their own accrual.
+        let pending = earned.saturating_add(take_referral_credit(&env, &user));
 
         let config: Config = env
             .storage()
@@ -949,6 +1025,12 @@ impl AccrualContract {
             env.events()
                 .publish((symbol_short!("fail_reg"), user.clone()), code);
             return Err(AccrualError::RegistryCallFailed);
+        }
+
+        // #1574: the first claim that earns this user a reward credits their
+        // referrer the configured bonus.
+        if earned > 0 {
+            pay_referral_bonus(&env, &registry, &user);
         }
 
         if amt_to_mint > 0 {
@@ -1065,6 +1147,47 @@ impl AccrualContract {
         Ok(())
     }
 
+    /// Admin-only: set the referral bonus, in points, credited to a referrer
+    /// when a user they referred claims their first reward (#1574). `0`
+    /// disables the bonus. The referrer receives the points on their own next
+    /// `claim`. Emits `ref_cfg` with the old and new values.
+    ///
+    /// Errors: `NotInitialized`, `InvalidConfig` above [`MAX_REFERRAL_BONUS`].
+    pub fn set_referral_bonus(env: Env, points: u64) -> Result<(), AccrualError> {
+        require_admin(&env)?;
+        if points > MAX_REFERRAL_BONUS {
+            return Err(AccrualError::InvalidConfig);
+        }
+        let old: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ReferralBonus)
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::ReferralBonus, &points);
+        env.events()
+            .publish((symbol_short!("ref_cfg"),), (old, points));
+        Ok(())
+    }
+
+    /// The configured referral bonus in points (0 = disabled). Read-only.
+    pub fn referral_bonus(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ReferralBonus)
+            .unwrap_or(0)
+    }
+
+    /// Referral bonus points owed to `referrer`, not yet settled by a claim.
+    /// Read-only.
+    pub fn referral_credit(env: Env, referrer: Address) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ReferralCredit(referrer))
+            .unwrap_or(0)
+    }
+
     /// The accrual admin address recorded at initialization.
     ///
     /// Errors: `NotInitialized` before the contract is set up.
@@ -1083,7 +1206,7 @@ impl AccrualContract {
             return Err(AccrualError::Unauthorized);
         }
         env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
-        env.events().publish((symbol_short!("admin_prop"), current), new_admin);
+        env.events().publish((soroban_sdk::Symbol::new(&env, "admin_prop"), current), new_admin);
         Ok(())
     }
 

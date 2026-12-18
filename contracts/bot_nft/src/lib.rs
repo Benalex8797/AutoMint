@@ -1528,7 +1528,7 @@ impl BotNFTContract {
         }
         env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
         env.storage().instance().extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
-        env.events().publish((symbol_short!("admin_prop"), current), new_admin);
+        env.events().publish((soroban_sdk::Symbol::new(&env, "admin_prop"), current), new_admin);
         Ok(())
     }
 

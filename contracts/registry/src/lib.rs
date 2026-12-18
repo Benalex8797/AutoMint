@@ -30,6 +30,20 @@
 //! | `set_admin` | *(none)* | `(current_admin: Address, new_admin: Address)` | `set_admin()` |
 //! | `adm_acpt` | *(none)* | `(old_admin: Address, new_admin: Address)` | `accept_admin()` |
 //! | `adm_cncl` | *(none)* | `(admin: Address, cancelled: Address)` | `cancel_admin_transfer()` |
+//! | `referral` | `[referrer: Address]` | `user: Address` | `register_with_referrer()` (alongside `register`) |
+//! | `freeze` | `[user: Address]` | `true` | `freeze_user()` |
+//! | `unfreeze` | `[user: Address]` | `false` | `unfreeze_user()` |
+//! | `rename` | `[user: Address]` | `(old_username: String, new_username: String)` | `change_username()` |
+//! | `setpts` | `[user: Address]` | `points: u64` | `set_points()` |
+//! | `unreg` | `[user: Address]` | `total_points: u64` | `unregister()` |
+//! | `bump` | `[user: Address]` | `timestamp: u64` | `bump_profile()` |
+//! | `reserve` | *(none)* | `username: String` | `reserve_username()` |
+//! | `unreserve` | *(none)* | `username: String` | `unreserve_username()` |
+//! | `usercnt` | *(none)* | `(previous: u32, count: u32)` | `verify_user_count()` (only when the cache was repaired) |
+//!
+//! A registration made through `register_with_referrer` publishes the usual
+//! `register` event followed by a `referral` event, so indexers that only
+//! follow `register` keep working unchanged (#1573).
 
 #![no_std]
 use soroban_sdk::{
@@ -82,6 +96,11 @@ pub enum DataKey {
     Writers,
     /// Ledger timestamp of the user's last `change_username` (#1566).
     UsernameChangedAt(Address),
+    /// Address that referred `user` at registration (#1573). Absent when the
+    /// user registered without a referrer.
+    Referrer(Address),
+    /// Set by the admin to block a user's self-service profile writes (#1571).
+    Frozen(Address),
 }
 
 
@@ -178,6 +197,12 @@ pub enum RegistryError {
     UsernameChangeTooSoon = 13,
     /// The username is reserved for administrative use (#1569).
     UsernameReserved = 14,
+    /// The referrer is the registering user, or is not a registered user
+    /// (#1573).
+    InvalidReferrer = 15,
+    /// The user is frozen by the admin and cannot change their profile
+    /// (#1571).
+    UserFrozen = 16,
 }
 
 const PAGE_SIZE: u32 = 200;
@@ -321,6 +346,112 @@ impl RegistryContract {
     /// bytes), `UsernameTaken` (already used by another address), `Overflow`
     /// (user counter exhausted).
     pub fn register(env: Env, user: Address, username: String) -> Result<(), RegistryError> {
+        Self::register_inner(&env, user, username, None)
+    }
+
+    /// Register `user` exactly like [`Self::register`], optionally recording
+    /// the address that referred them (#1573). The referrer must already be
+    /// registered and must not be `user`. The referrer is stored and can be
+    /// read back with [`Self::get_referrer`]; the accrual contract uses it to
+    /// pay the referral bonus on the user's first claim (#1574).
+    ///
+    /// Emits `register`, then `referral` (topics `[referrer]`, data `user`)
+    /// when a referrer is given.
+    ///
+    /// Auth: `user.require_auth()`.
+    ///
+    /// Errors: everything [`Self::register`] returns, plus `InvalidReferrer`.
+    pub fn register_with_referrer(
+        env: Env,
+        user: Address,
+        username: String,
+        referrer: Option<Address>,
+    ) -> Result<(), RegistryError> {
+        Self::register_inner(&env, user, username, referrer)
+    }
+
+    /// The address that referred `user` at registration, or `None` (#1573).
+    /// Read-only.
+    pub fn get_referrer(env: Env, user: Address) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::Referrer(user))
+    }
+
+    /// Number of registered users (#1572). Maintained as a counter that is
+    /// incremented on every registration and decremented on `unregister`, so
+    /// stats pages can read it without an indexer. Equivalent to
+    /// [`Self::total_users`]. Read-only.
+    pub fn get_user_count(env: Env) -> u32 {
+        Self::total_users(env)
+    }
+
+    /// Admin-only: freeze `user` (#1571). A frozen user cannot rename or
+    /// unregister until [`Self::unfreeze_user`] is called. Emits `freeze`
+    /// (topics `[user]`, data `true`).
+    ///
+    /// Errors: `NotInitialized`, `NotRegistered`.
+    pub fn freeze_user(env: Env, user: Address) -> Result<(), RegistryError> {
+        Self::require_admin(&env)?;
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::UserProfile(user.clone()))
+        {
+            return Err(RegistryError::NotRegistered);
+        }
+        let key = DataKey::Frozen(user.clone());
+        env.storage().persistent().set(&key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
+        env.events().publish((symbol_short!("freeze"), user), true);
+        Ok(())
+    }
+
+    /// Admin-only: lift a freeze set by [`Self::freeze_user`] (#1571). Emits
+    /// `unfreeze` (topics `[user]`, data `false`).
+    ///
+    /// Errors: `NotInitialized`.
+    pub fn unfreeze_user(env: Env, user: Address) -> Result<(), RegistryError> {
+        Self::require_admin(&env)?;
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Frozen(user.clone()));
+        env.events()
+            .publish((symbol_short!("unfreeze"), user), false);
+        Ok(())
+    }
+
+    /// Whether `user` is currently frozen (#1571). Read-only.
+    pub fn is_frozen(env: Env, user: Address) -> bool {
+        Self::frozen(&env, &user)
+    }
+}
+
+impl RegistryContract {
+    fn require_admin(env: &Env) -> Result<(), RegistryError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(RegistryError::NotInitialized)?;
+        admin.require_auth();
+        Ok(())
+    }
+
+    fn frozen(env: &Env, user: &Address) -> bool {
+        env.storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::Frozen(user.clone()))
+            .unwrap_or(false)
+    }
+
+    fn register_inner(
+        env: &Env,
+        user: Address,
+        username: String,
+        referrer: Option<Address>,
+    ) -> Result<(), RegistryError> {
+        let env = env.clone();
         user.require_auth();
 
         // Check if user is already registered
@@ -358,6 +489,18 @@ impl RegistryContract {
             .has(&DataKey::Username(normalized.clone()))
         {
             return Err(RegistryError::UsernameTaken);
+        }
+
+        // #1573: a referrer must be another, already-registered user.
+        if let Some(ref r) = referrer {
+            if *r == user
+                || !env
+                    .storage()
+                    .persistent()
+                    .has(&DataKey::UserProfile(r.clone()))
+            {
+                return Err(RegistryError::InvalidReferrer);
+            }
         }
 
         // Create new user profile with initial values
@@ -429,8 +572,23 @@ impl RegistryContract {
             env.ledger().timestamp(),
         );
 
+        // #1573: record the referrer and make it indexable.
+        if let Some(referrer) = referrer {
+            let key = DataKey::Referrer(user.clone());
+            env.storage().persistent().set(&key, &referrer);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
+            env.events()
+                .publish((symbol_short!("referral"), referrer), user);
+        }
+
         Ok(())
     }
+}
+
+#[contractimpl]
+impl RegistryContract {
 
     /// #373: ASCII-only lowercase for username normalization.
     ///
@@ -1274,6 +1432,9 @@ impl RegistryContract {
     /// Errors: `NotRegistered`, `Unauthorized` (bots still held).
     pub fn unregister(env: Env, user: Address) -> Result<(), RegistryError> {
         user.require_auth();
+        if Self::frozen(&env, &user) {
+            return Err(RegistryError::UserFrozen);
+        }
         let profile: UserProfile = env
             .storage()
             .persistent()
@@ -1339,6 +1500,9 @@ impl RegistryContract {
         new_username: String,
     ) -> Result<(), RegistryError> {
         user.require_auth();
+        if Self::frozen(&env, &user) {
+            return Err(RegistryError::UserFrozen);
+        }
         let mut profile: UserProfile = env
             .storage()
             .persistent()
