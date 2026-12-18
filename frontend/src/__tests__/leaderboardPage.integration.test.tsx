@@ -108,11 +108,11 @@ describe("Leaderboard page season toggle (#371)", () => {
 
     expect(screen.getByTestId("season-toggle")).toBeInTheDocument();
     expect(screen.getByTestId("toggle-all-time")).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByText("Season 2")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Season 2 (current)" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("toggle-season"));
+    fireEvent.change(screen.getByTestId("season-select"), { target: { value: "2" } });
     expect(mockState.leaderboardCalls.at(-1)).toEqual([undefined, 2]);
-    expect(screen.getByTestId("toggle-season")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("season-select")).toHaveValue("2");
 
     fireEvent.click(screen.getByTestId("toggle-all-time"));
     expect(mockState.leaderboardCalls.at(-1)).toEqual([undefined, undefined]);
@@ -128,11 +128,30 @@ describe("Leaderboard page season toggle (#371)", () => {
     expect(mockState.profileCalls.at(-1)).toEqual(["GABC123"]);
     expect(mockState.accrualCalls.at(-1)).toEqual(["GABC123"]);
 
-    fireEvent.click(screen.getByTestId("toggle-season"));
+    fireEvent.change(screen.getByTestId("season-select"), { target: { value: "3" } });
     expect(mockState.profileCalls.at(-1)).toEqual([]);
     expect(mockState.accrualCalls.at(-1)).toEqual([]);
 
     // The season row itself still renders with its display name.
     expect(screen.getByText("Alice")).toBeInTheDocument();
+  });
+
+  // #1450
+  it("lists every season from the latest back to 1 and loads an earlier one", () => {
+    mockState.season = 4;
+    mockState.rows = [ROW];
+    render(<LeaderboardPage />);
+
+    const options = screen
+      .getAllByRole("option")
+      .map((o) => (o as HTMLOptionElement).value)
+      .filter(Boolean);
+    expect(options).toEqual(["4", "3", "2", "1"]);
+
+    fireEvent.change(screen.getByTestId("season-select"), { target: { value: "1" } });
+    expect(mockState.leaderboardCalls.at(-1)).toEqual([undefined, 1]);
+
+    fireEvent.change(screen.getByTestId("season-select"), { target: { value: "" } });
+    expect(mockState.leaderboardCalls.at(-1)).toEqual([undefined, undefined]);
   });
 });

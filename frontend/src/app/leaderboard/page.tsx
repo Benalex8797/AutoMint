@@ -98,20 +98,33 @@ export default function LeaderboardPage() {
           >
             All-time
           </button>
-          <button
-            type="button"
-            onClick={() => setSelectedSeason(season)}
-            aria-pressed={selectedSeason !== null}
-            data-testid="toggle-season"
+          {/* #1450 — pick any season from the latest back to 1. */}
+          <label htmlFor="season-select" className="sr-only">
+            Season
+          </label>
+          <select
+            id="season-select"
+            data-testid="season-select"
+            value={selectedSeason === null ? "" : String(selectedSeason)}
+            onChange={(event) =>
+              setSelectedSeason(event.target.value === "" ? null : Number(event.target.value))
+            }
             className={clsx(
-              "rounded-full border px-3 py-1 text-xs font-semibold transition-colors",
+              "rounded-full border bg-transparent px-3 py-1 text-xs font-semibold transition-colors",
               selectedSeason !== null
                 ? "border-gold/60 bg-gold/15 text-gold"
                 : "border-liner text-muted hover:text-text",
             )}
           >
-            Season {season}
-          </button>
+            <option value="" disabled={selectedSeason === null}>
+              Past seasons
+            </option>
+            {Array.from({ length: season }, (_, i) => season - i).map((n) => (
+              <option key={n} value={n}>
+                {n === season ? `Season ${n} (current)` : `Season ${n}`}
+              </option>
+            ))}
+          </select>
         </div>
       )}
 
