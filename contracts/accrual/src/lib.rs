@@ -959,6 +959,22 @@ impl AccrualContract {
         Ok(pending as i128)
     }
 
+    /// Claim all rewards accrued by the caller's owned bots (#1579).
+    ///
+    /// Accrual is intentionally maintained per user rather than per bot, so
+    /// this entry point settles the caller's aggregate rate in one operation;
+    /// it is equivalent to claiming every owned bot without repeated token
+    /// and registry calls. The caller must authorize the operation exactly as
+    /// with `claim`.
+    pub fn claim_all(
+        env: Env,
+        user: Address,
+        token_contract: Address,
+        registry: Address,
+    ) -> Result<i128, AccrualError> {
+        Self::claim(env, user, token_contract, registry)
+    }
+
     /// Admin-only: change how many points one whole AMT token costs. The
     /// new value must be non-zero and within a 2x jump of the current
     /// value, so a misconfiguration cannot silently devalue or revalue
