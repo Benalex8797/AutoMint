@@ -205,6 +205,9 @@ Automated CI Workflows:
 ## Documentation Links
 
 - [Contract Architecture Specification](docs/ARCHITECTURE.md) (`docs/ARCHITECTURE.md`)
+- [Contract Error Reference](docs/contracts/ERRORS.md) (`docs/contracts/ERRORS.md`)
+- [Contract Storage Layout](docs/contracts/STORAGE.md) (`docs/contracts/STORAGE.md`)
+- [Contract Event Schemas](docs/contracts/EVENTS.md) (`docs/contracts/EVENTS.md`)
 - [Contract Deployment Runbook](docs/DEPLOY.md) (`docs/DEPLOY.md`)
 - [Developer Onboarding Guide](docs/ONBOARDING.md) (`docs/ONBOARDING.md`)
 - [Sequence & Journey Flows](docs/FLOWS.md) (`docs/FLOWS.md`)
