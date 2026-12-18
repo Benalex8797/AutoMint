@@ -295,7 +295,7 @@ impl BotNFTContract {
     }
 
     /// Admin-only: point this contract at the accrual contract. Once set,
-    /// every mint and transfer best-effort invokes `sync_rate` on accrual
+    /// every mint and transfer best-effort invokes `sync_rate_from_bot_nft` on accrual
     /// for the affected users so a rate change never needs a manual
     /// follow-up.
     ///
@@ -417,10 +417,10 @@ impl BotNFTContract {
         let Some(accrual) = env.storage().instance().get::<_, Address>(&DataKey::Accrual) else {
             return Ok(());
         };
-        let mut args = Vec::new(env);
-        args.push_back(user.clone().into_val(env));
         let result = env.try_invoke_contract::<soroban_sdk::Val, soroban_sdk::Error>(
-            &accrual, &soroban_sdk::Symbol::new(env, "sync_rate"), args,
+            &accrual,
+            &soroban_sdk::Symbol::new(env, "sync_rate_from_bot_nft"),
+            Self::accrual_sync_args(env, user),
         );
         if result.is_err() || matches!(&result, Ok(Err(_))) {
             return Err(BotNFTError::AccrualSyncFailed);
@@ -703,14 +703,24 @@ impl BotNFTContract {
             .instance()
             .get::<_, Address>(&DataKey::Accrual)
         {
-            let mut args = Vec::new(env);
-            args.push_back(user.clone().into_val(env));
             let _ = env.try_invoke_contract::<soroban_sdk::Val, soroban_sdk::Error>(
                 &accrual,
-                &soroban_sdk::Symbol::new(env, "sync_rate"),
-                args,
+                &soroban_sdk::Symbol::new(env, "sync_rate_from_bot_nft"),
+                Self::accrual_sync_args(env, user),
             );
         }
+    }
+
+    /// Arguments for accrual's `sync_rate_from_bot_nft`: the user and their
+    /// new combined rate. The rate is passed in rather than read back by
+    /// accrual, because a call back into this contract from inside one of
+    /// its own invocations is re-entry, which Soroban rejects (#1582).
+    fn accrual_sync_args(env: &Env, user: &Address) -> Vec<soroban_sdk::Val> {
+        let rate = Self::get_user_total_rate(env.clone(), user.clone());
+        let mut args = Vec::new(env);
+        args.push_back(user.clone().into_val(env));
+        args.push_back(rate.into_val(env));
+        args
     }
 
     /// Transfer `bot_id` from `from` to `to`. A self-transfer (`from ==

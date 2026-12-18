@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #![no_std]
+use automint_common::accrual_math;
 use soroban_sdk::{
     auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
     contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, Address,
@@ -301,16 +302,69 @@ fn set_frozen(env: &Env, user: &Address, frozen: bool) -> Result<(), AccrualErro
     Ok(())
 }
 
-
-fn calculate_accrued_points(env: &Env, accrual: &UserAccrual, now: u64) -> Result<(u64, u64), AccrualError> {
-    let max_window: u64 = env.storage().instance().get(&DataKey::MaxAccrualWindow)
+fn calculate_accrued_points(
+    env: &Env,
+    accrual: &UserAccrual,
+    now: u64,
+) -> Result<(u64, u64), AccrualError> {
+    let max_window: u64 = env
+        .storage()
+        .instance()
+        .get(&DataKey::MaxAccrualWindow)
         .unwrap_or(DEFAULT_MAX_ACCRUAL_WINDOW);
-    let elapsed = now.saturating_sub(accrual.last_claim_ts).min(max_window);
-    let numerator = (elapsed as u128).checked_mul(accrual.rate as u128)
-        .and_then(|value| value.checked_add(accrual.leftover as u128))
-        .ok_or(AccrualError::ArithmeticOverflow)?;
-    let pending = u64::try_from(numerator / 3600).map_err(|_| AccrualError::ArithmeticOverflow)?;
-    Ok((pending, (numerator % 3600) as u64))
+    let elapsed = accrual_math::capped_elapsed(now, accrual.last_claim_ts, max_window);
+    accrual_math::accrued_points(accrual.rate, elapsed, accrual.leftover)
+        .ok_or(AccrualError::ArithmeticOverflow)
+}
+
+/// Settle `user`'s accrual at the stored rate, then switch to `rate`, or to
+/// the rate read from bot_nft when `rate` is `None`. Shared by `sync_rate`
+/// and `sync_rate_from_bot_nft`.
+fn resync_rate(env: &Env, user: &Address, rate: Option<u64>) -> Result<u64, AccrualError> {
+    require_unfrozen(env, user)?;
+    let Some(mut accrual) = env
+        .storage()
+        .persistent()
+        .get::<_, UserAccrual>(&DataKey::UserAccrual(user.clone()))
+    else {
+        return Ok(0);
+    };
+    let now = env.ledger().timestamp();
+    let (settled, leftover) = calculate_accrued_points(env, &accrual, now)?;
+    accrual.leftover = leftover;
+    accrual.carry_points = accrual.carry_points.saturating_add(settled);
+    accrual.lifetime_points = accrual.lifetime_points.saturating_add(settled);
+    accrual.last_claim_ts = now;
+    accrual.rate = match rate {
+        Some(rate) => rate,
+        None => {
+            let bot_nft: Address = env
+                .storage()
+                .instance()
+                .get(&DataKey::BotNft)
+                .ok_or(AccrualError::NotInitialized)?;
+            BotNftClient::new(env, &bot_nft).get_user_total_rate(user)
+        }
+    };
+
+    if settled > 0 {
+        let registry: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Registry)
+            .ok_or(AccrualError::NotInitialized)?;
+        RegistryClient::new(env, &registry).add_points(user, &settled);
+    }
+
+    env.storage()
+        .persistent()
+        .set(&DataKey::UserAccrual(user.clone()), &accrual);
+    env.storage().persistent().extend_ttl(
+        &DataKey::UserAccrual(user.clone()),
+        LEDGER_THRESHOLD,
+        LEDGER_BUMP,
+    );
+    Ok(settled)
 }
 
 fn require_accrual_unpaused(env: &Env) -> Result<(), AccrualError> {
@@ -677,45 +731,31 @@ impl AccrualContract {
     /// Errors: `Frozen` for a frozen user, `NotInitialized` when the
     /// bot_nft address is missing.
     pub fn sync_rate(env: Env, user: Address) -> Result<u64, AccrualError> {
-        require_unfrozen(&env, &user)?;
-        let Some(mut accrual) = env
-            .storage()
-            .persistent()
-            .get::<_, UserAccrual>(&DataKey::UserAccrual(user.clone()))
-        else {
-            return Ok(0);
-        };
-        let now = env.ledger().timestamp();
-        let (settled, leftover) = calculate_accrued_points(&env, &accrual, now)?;
-        accrual.leftover = leftover;
-        accrual.carry_points = accrual.carry_points.saturating_add(settled);
-        accrual.lifetime_points = accrual.lifetime_points.saturating_add(settled);
-        accrual.last_claim_ts = now;
+        resync_rate(&env, &user, None)
+    }
+
+    /// Same as `sync_rate`, but with the user's new combined rate supplied
+    /// by the bot_nft contract itself. bot_nft calls this on every mint,
+    /// transfer, burn and tier-rate change.
+    ///
+    /// It exists because bot_nft cannot use `sync_rate` from inside its own
+    /// calls: `sync_rate` reads the rate back from bot_nft, and Soroban
+    /// rejects that re-entry, so the old hook failed every time. Pending
+    /// rewards kept accruing at the old rate, and a sold bot kept paying its
+    /// seller (#1582).
+    ///
+    /// Auth: the configured bot_nft contract only, so no one else can set a
+    /// rate.
+    ///
+    /// Errors: as `sync_rate`.
+    pub fn sync_rate_from_bot_nft(env: Env, user: Address, rate: u64) -> Result<u64, AccrualError> {
         let bot_nft: Address = env
             .storage()
             .instance()
             .get(&DataKey::BotNft)
             .ok_or(AccrualError::NotInitialized)?;
-        accrual.rate = BotNftClient::new(&env, &bot_nft).get_user_total_rate(&user);
-
-        if settled > 0 {
-            let registry: Address = env
-                .storage()
-                .instance()
-                .get(&DataKey::Registry)
-                .ok_or(AccrualError::NotInitialized)?;
-            RegistryClient::new(&env, &registry).add_points(&user, &settled);
-        }
-
-        env.storage()
-            .persistent()
-            .set(&DataKey::UserAccrual(user.clone()), &accrual);
-        env.storage().persistent().extend_ttl(
-            &DataKey::UserAccrual(user),
-            LEDGER_THRESHOLD,
-            LEDGER_BUMP,
-        );
-        Ok(settled)
+        bot_nft.require_auth();
+        resync_rate(&env, &user, Some(rate))
     }
 
     /// Starts accruing for `user` at the combined rate of the bots they own,
@@ -800,6 +840,51 @@ impl AccrualContract {
         Ok(pending as u128)
     }
 
+    /// Pending AMT for the whole account (#1580): the sum, across every bot
+    /// `user` owns, of the AMT a `claim` would mint right now, in token base
+    /// units (whole tokens scaled by `amt_scale`).
+    ///
+    /// Accrual is tracked per user at the combined rate of their bots, so
+    /// one read covers every bot. The total counts the carried points, the
+    /// points earned since the last claim/settle (including the sub-hour
+    /// remainder), and referral credit the next claim would fold in. Only
+    /// whole tokens are counted; points below `points_per_amt` stay pending.
+    ///
+    /// Read-only. Returns 0 for a user who has never started accruing.
+    ///
+    /// Errors: `NotInitialized` when config is missing, `ArithmeticOverflow`
+    /// when the amount does not fit.
+    pub fn pending_rewards(env: Env, user: Address) -> Result<i128, AccrualError> {
+        let config: Config = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config)
+            .ok_or(AccrualError::NotInitialized)?;
+        let Some(accrual) = env
+            .storage()
+            .persistent()
+            .get::<_, UserAccrual>(&DataKey::UserAccrual(user.clone()))
+        else {
+            return Ok(0);
+        };
+        let (earned, _) = calculate_accrued_points(&env, &accrual, env.ledger().timestamp())?;
+        let referral: u64 = env
+            .storage()
+            .persistent()
+            .get::<_, u64>(&DataKey::ReferralCredit(user))
+            .unwrap_or(0)
+            .min(MAX_REFERRAL_BONUS);
+        let points = accrual
+            .carry_points
+            .saturating_add(earned)
+            .saturating_add(referral);
+        let (whole_amt, _) = accrual_math::points_to_amt(points, config.points_per_amt)
+            .ok_or(AccrualError::InvalidConfig)?;
+        (whole_amt as i128)
+            .checked_mul(config.amt_scale)
+            .ok_or(AccrualError::ArithmeticOverflow)
+    }
+
     /// Seconds until the next AMT token will be earned. Returns 0 if the user
     /// already has enough carry points for the next token or if their rate is 0.
     /// Computed from carry_points, pending points, points_per_amt, and accrual rate.
@@ -829,7 +914,8 @@ impl AccrualContract {
             return Ok(0);
         }
 
-        let seconds = ((points_needed as u128 * 3600).saturating_add(accrual.rate as u128 - 1))
+        let seconds = ((points_needed as u128 * accrual_math::SECONDS_PER_HOUR as u128)
+            .saturating_add(accrual.rate as u128 - 1))
             / (accrual.rate as u128);
         Ok(seconds as u64)
     }
@@ -1018,12 +1104,12 @@ impl AccrualContract {
         // Total redeemable carry points
         let updated_carry = accrual.carry_points.saturating_add(pending);
 
-        // Number of AMT tokens to mint
-        let amt_to_mint = updated_carry / config.points_per_amt;
-
-        // Carry forward only the points below the mint threshold; the
-        // sub-hour remainder of the accrual is carried in `leftover`.
-        let remaining_carry = updated_carry % config.points_per_amt;
+        // Number of AMT tokens to mint, and the points below the mint
+        // threshold to carry forward; the sub-hour remainder of the accrual
+        // is carried in `leftover`.
+        let (amt_to_mint, remaining_carry) =
+            accrual_math::points_to_amt(updated_carry, config.points_per_amt)
+                .ok_or(AccrualError::InvalidConfig)?;
 
         // Lifetime points accumulation
         let updated_lifetime = accrual.lifetime_points.saturating_add(pending);
@@ -2999,4 +3085,379 @@ mod settle_tests {
         );
     }
 
+}
+
+/// Account-wide pending rewards (#1580), accrual across tier changes (#1581)
+/// and across bot transfers mid-period (#1582), exercised against a full
+/// deployment where bot_nft syncs accrual on every mint and transfer.
+#[cfg(test)]
+mod reward_tests {
+    use super::*;
+    use automint_bot_nft::{BotNFTContractClient, BotTier};
+    use automint_registry::RegistryContractClient;
+    use automint_testutils::{deploy_all, register_user, Deployment, DEFAULT_POINTS_PER_AMT};
+    use automint_token::AMTTokenClient;
+    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::Env;
+
+    const HOUR: u64 = 3600;
+    /// One whole AMT in base units: the shared deployment's token has 7 decimals.
+    const AMT: i128 = 10_000_000;
+    /// bot_nft's `set_tier_rate` timelock.
+    const TIMELOCK: u64 = 48 * HOUR;
+
+    fn advance(env: &Env, seconds: u64) {
+        env.ledger().with_mut(|l| {
+            l.timestamp += seconds;
+            l.sequence_number += 1;
+        });
+    }
+
+    fn accrual<'a>(d: &Deployment<'a>) -> AccrualContractClient<'a> {
+        AccrualContractClient::new(&d.env, &d.accrual_id)
+    }
+
+    fn bots<'a>(d: &Deployment<'a>) -> BotNFTContractClient<'a> {
+        BotNFTContractClient::new(&d.env, &d.bot_nft_id)
+    }
+
+    fn registered(d: &Deployment, name: &str) -> Address {
+        let user = Address::generate(&d.env);
+        register_user(&d.env, &d.registry_id, &user, name);
+        user
+    }
+
+    /// Registers `name`, mints one Basic bot and starts accrual.
+    fn accruing_user(d: &Deployment, name: &str) -> Address {
+        let user = registered(d, name);
+        bots(d).mint_basic(&user);
+        accrual(d).start_accrual(&user);
+        user
+    }
+
+    /// Effective rate (tier base plus rarity bonus) of one bot.
+    fn bot_rate(d: &Deployment, bot_id: u64) -> u64 {
+        bots(d).get_bot(&bot_id).accrual_rate
+    }
+
+    fn lifetime(d: &Deployment, user: &Address) -> u64 {
+        accrual(d).get_accrual_state(user).unwrap().lifetime_points
+    }
+
+    fn registry_points(d: &Deployment, user: &Address) -> u64 {
+        RegistryContractClient::new(&d.env, &d.registry_id)
+            .get_user(user)
+            .total_points
+    }
+
+    fn amt_for(points: u64) -> i128 {
+        (points / DEFAULT_POINTS_PER_AMT) as i128 * AMT
+    }
+
+    /// Claims for `user` and returns the AMT base units minted.
+    fn claim_minted(d: &Deployment, user: &Address) -> i128 {
+        let token = AMTTokenClient::new(&d.env, &d.token_id);
+        let before = token.balance(user);
+        accrual(d).claim(user, &d.token_id, &d.registry_id);
+        token.balance(user) - before
+    }
+
+    // ── #1580: pending_rewards for a whole account ────────────────────────
+
+    #[test]
+    fn pending_rewards_is_zero_for_an_account_that_never_started() {
+        let d = deploy_all(Env::default());
+        let user = registered(&d, "idle");
+        assert_eq!(accrual(&d).pending_rewards(&user), 0);
+    }
+
+    #[test]
+    fn pending_rewards_sums_every_owned_bot() {
+        let d = deploy_all(Env::default());
+        let user = registered(&d, "fleet");
+        let b1 = bots(&d).mint_basic(&user);
+        let b2 = bots(&d).admin_mint(&user, &BotTier::Silver);
+        let b3 = bots(&d).admin_mint(&user, &BotTier::Gold);
+        accrual(&d).start_accrual(&user);
+        let rate = bot_rate(&d, b1) + bot_rate(&d, b2) + bot_rate(&d, b3);
+        assert_eq!(bots(&d).get_user_total_rate(&user), rate);
+
+        advance(&d.env, 10 * HOUR);
+
+        let expected = amt_for(10 * rate);
+        assert!(expected > 0);
+        assert_eq!(accrual(&d).pending_rewards(&user), expected);
+    }
+
+    #[test]
+    fn pending_rewards_counts_only_whole_tokens() {
+        let d = deploy_all(Env::default());
+        let user = accruing_user(&d, "partial");
+        let rate = bots(&d).get_user_total_rate(&user);
+        // Just short of one token's worth of points.
+        let hours = (DEFAULT_POINTS_PER_AMT - 1) / rate;
+        advance(&d.env, hours * HOUR);
+        assert_eq!(accrual(&d).pending_rewards(&user), 0);
+    }
+
+    #[test]
+    fn pending_rewards_matches_what_claim_mints_and_resets_after_it() {
+        let d = deploy_all(Env::default());
+        let user = registered(&d, "claimer");
+        bots(&d).mint_basic(&user);
+        bots(&d).admin_mint(&user, &BotTier::Bronze);
+        accrual(&d).start_accrual(&user);
+
+        advance(&d.env, 37 * HOUR + 1234);
+        // Settling banks points into carry; the read must still count them.
+        accrual(&d).settle(&Vec::from_array(&d.env, [user.clone()]));
+        advance(&d.env, 5 * HOUR);
+
+        let pending = accrual(&d).pending_rewards(&user);
+        assert!(pending > 0);
+        assert_eq!(claim_minted(&d, &user), pending);
+        assert_eq!(accrual(&d).pending_rewards(&user), 0);
+    }
+
+    #[test]
+    fn pending_rewards_is_read_only() {
+        let d = deploy_all(Env::default());
+        let user = accruing_user(&d, "reader");
+        advance(&d.env, 300 * HOUR);
+        let before = accrual(&d).get_accrual_state(&user);
+        let first = accrual(&d).pending_rewards(&user);
+        assert_eq!(accrual(&d).pending_rewards(&user), first);
+        assert_eq!(accrual(&d).get_accrual_state(&user), before);
+    }
+
+    // ── #1581: accrual across tier upgrades ───────────────────────────────
+
+    #[test]
+    fn upgrading_to_a_higher_tier_pays_each_period_at_its_own_rate() {
+        let d = deploy_all(Env::default());
+        let user = accruing_user(&d, "upgrader");
+        let basic_rate = bots(&d).get_user_total_rate(&user);
+
+        advance(&d.env, 10 * HOUR);
+        // The mint syncs accrual: the first 10h are banked at the Basic rate.
+        let gold = bots(&d).admin_mint(&user, &BotTier::Gold);
+        let upgraded_rate = basic_rate + bot_rate(&d, gold);
+        assert_eq!(
+            accrual(&d).get_accrual_state(&user).unwrap().rate,
+            upgraded_rate
+        );
+        assert_eq!(lifetime(&d, &user), 10 * basic_rate);
+
+        advance(&d.env, 10 * HOUR);
+        let expected = 10 * basic_rate + 10 * upgraded_rate;
+        assert_eq!(amt_for(expected), accrual(&d).pending_rewards(&user));
+        assert_eq!(claim_minted(&d, &user), amt_for(expected));
+        assert_eq!(lifetime(&d, &user), expected);
+        assert_eq!(registry_points(&d, &user), expected);
+    }
+
+    #[test]
+    fn upgrade_mid_hour_keeps_the_sub_point_remainder() {
+        let d = deploy_all(Env::default());
+        let user = accruing_user(&d, "midhour");
+        let basic_rate = bots(&d).get_user_total_rate(&user);
+
+        // Half an hour at the Basic rate: no whole point yet, but not lost.
+        advance(&d.env, HOUR / 2);
+        let silver = bots(&d).admin_mint(&user, &BotTier::Silver);
+        let upgraded_rate = basic_rate + bot_rate(&d, silver);
+
+        advance(&d.env, 3 * HOUR + HOUR / 2);
+        // Exact point-seconds across both periods, floored once.
+        let expected = (basic_rate * (HOUR / 2) + upgraded_rate * (3 * HOUR + HOUR / 2)) / HOUR;
+        accrual(&d).claim(&user, &d.token_id, &d.registry_id);
+        assert_eq!(lifetime(&d, &user), expected);
+    }
+
+    #[test]
+    fn tier_rate_change_pays_old_rate_before_and_new_rate_after() {
+        let d = deploy_all(Env::default());
+        let user = registered(&d, "holder");
+        let bronze = bots(&d).admin_mint(&user, &BotTier::Bronze);
+        accrual(&d).start_accrual(&user);
+        let old_rate = bot_rate(&d, bronze);
+
+        // Schedule a 2x Bronze rate; accrual keeps the old rate through the timelock.
+        bots(&d).set_tier_rate(&BotTier::Bronze, &(BotTier::Bronze.rate() * 2));
+        advance(&d.env, TIMELOCK);
+        assert_eq!(accrual(&d).get_accrual_state(&user).unwrap().rate, old_rate);
+
+        bots(&d).execute_tier_rate(&BotTier::Bronze);
+        let new_rate = bot_rate(&d, bronze);
+        assert!(new_rate > old_rate);
+        assert_eq!(accrual(&d).get_accrual_state(&user).unwrap().rate, new_rate);
+        // Everything before the change was banked at the old rate.
+        assert_eq!(lifetime(&d, &user), 48 * old_rate);
+
+        advance(&d.env, 20 * HOUR);
+        let expected = 48 * old_rate + 20 * new_rate;
+        assert_eq!(accrual(&d).pending_rewards(&user), amt_for(expected));
+        assert_eq!(claim_minted(&d, &user), amt_for(expected));
+        assert_eq!(lifetime(&d, &user), expected);
+    }
+
+    #[test]
+    fn tier_rate_cut_pays_old_rate_before_and_new_rate_after() {
+        let d = deploy_all(Env::default());
+        let user = registered(&d, "cut");
+        let gold = bots(&d).admin_mint(&user, &BotTier::Gold);
+        accrual(&d).start_accrual(&user);
+        let old_rate = bot_rate(&d, gold);
+
+        bots(&d).set_tier_rate(&BotTier::Gold, &(BotTier::Gold.rate() / 2));
+        advance(&d.env, TIMELOCK);
+        bots(&d).execute_tier_rate(&BotTier::Gold);
+        let new_rate = bot_rate(&d, gold);
+        assert!(new_rate < old_rate);
+
+        advance(&d.env, 10 * HOUR);
+        accrual(&d).claim(&user, &d.token_id, &d.registry_id);
+        assert_eq!(lifetime(&d, &user), 48 * old_rate + 10 * new_rate);
+    }
+
+    // ── #1582: accrual across transfers mid-period ────────────────────────
+
+    #[test]
+    fn direct_transfer_splits_rewards_at_the_transfer_time() {
+        let d = deploy_all(Env::default());
+        let seller = accruing_user(&d, "seller");
+        let buyer = accruing_user(&d, "buyer");
+        let seller_base = bots(&d).get_user_total_rate(&seller);
+        let buyer_base = bots(&d).get_user_total_rate(&buyer);
+        let gold = bots(&d).admin_mint(&seller, &BotTier::Gold);
+        let gold_rate = bot_rate(&d, gold);
+
+        advance(&d.env, 10 * HOUR);
+        bots(&d).transfer(&gold, &seller, &buyer);
+        advance(&d.env, 10 * HOUR);
+
+        let seller_expected = 10 * (seller_base + gold_rate) + 10 * seller_base;
+        let buyer_expected = 10 * buyer_base + 10 * (buyer_base + gold_rate);
+        assert_eq!(
+            accrual(&d).pending_rewards(&seller),
+            amt_for(seller_expected)
+        );
+        assert_eq!(accrual(&d).pending_rewards(&buyer), amt_for(buyer_expected));
+        assert_eq!(claim_minted(&d, &seller), amt_for(seller_expected));
+        assert_eq!(claim_minted(&d, &buyer), amt_for(buyer_expected));
+        assert_eq!(lifetime(&d, &seller), seller_expected);
+        assert_eq!(lifetime(&d, &buyer), buyer_expected);
+    }
+
+    #[test]
+    fn approved_transfer_from_splits_rewards_at_the_transfer_time() {
+        let d = deploy_all(Env::default());
+        let seller = accruing_user(&d, "owner");
+        let buyer = accruing_user(&d, "receiver");
+        let operator = Address::generate(&d.env);
+        let seller_base = bots(&d).get_user_total_rate(&seller);
+        let buyer_base = bots(&d).get_user_total_rate(&buyer);
+        let silver = bots(&d).admin_mint(&seller, &BotTier::Silver);
+        let silver_rate = bot_rate(&d, silver);
+        bots(&d).approve(&seller, &operator, &silver, &u32::MAX);
+
+        advance(&d.env, 7 * HOUR);
+        bots(&d).transfer_from(&operator, &seller, &buyer, &silver);
+        advance(&d.env, 9 * HOUR);
+
+        accrual(&d).claim(&seller, &d.token_id, &d.registry_id);
+        accrual(&d).claim(&buyer, &d.token_id, &d.registry_id);
+        assert_eq!(
+            lifetime(&d, &seller),
+            7 * (seller_base + silver_rate) + 9 * seller_base
+        );
+        assert_eq!(
+            lifetime(&d, &buyer),
+            7 * buyer_base + 9 * (buyer_base + silver_rate)
+        );
+    }
+
+    #[test]
+    fn seller_keeps_rewards_earned_before_transferring_their_only_bot() {
+        let d = deploy_all(Env::default());
+        let seller = registered(&d, "exiting");
+        let gold = bots(&d).admin_mint(&seller, &BotTier::Gold);
+        accrual(&d).start_accrual(&seller);
+        let gold_rate = bot_rate(&d, gold);
+        let buyer = accruing_user(&d, "newowner");
+
+        advance(&d.env, 12 * HOUR);
+        bots(&d).transfer(&gold, &seller, &buyer);
+        assert_eq!(accrual(&d).get_accrual_state(&seller).unwrap().rate, 0);
+        // Time after the sale earns the seller nothing.
+        advance(&d.env, 100 * HOUR);
+
+        let expected = 12 * gold_rate;
+        assert_eq!(accrual(&d).pending_rewards(&seller), amt_for(expected));
+        assert_eq!(claim_minted(&d, &seller), amt_for(expected));
+        assert_eq!(lifetime(&d, &seller), expected);
+    }
+
+    #[test]
+    fn marketplace_sale_pays_seller_until_listing_and_buyer_from_purchase() {
+        let d = deploy_all(Env::default());
+        let seller = accruing_user(&d, "lister");
+        let buyer = accruing_user(&d, "shopper");
+        let seller_base = bots(&d).get_user_total_rate(&seller);
+        let buyer_base = bots(&d).get_user_total_rate(&buyer);
+        let gold = bots(&d).admin_mint(&seller, &BotTier::Gold);
+        let gold_rate = bot_rate(&d, gold);
+
+        let price = 1000 * AMT;
+        d.token.mint(&buyer, &price);
+
+        // 10h owned by the seller, 5h in escrow, 10h owned by the buyer.
+        advance(&d.env, 10 * HOUR);
+        let listing = d
+            .marketplace
+            .list_bot(&seller, &gold, &price, &d.token_id, &(7 * 24 * HOUR));
+        advance(&d.env, 5 * HOUR);
+        d.marketplace.buy_bot(&buyer, &listing);
+        assert_eq!(bots(&d).get_bot(&gold).owner, buyer);
+        advance(&d.env, 10 * HOUR);
+
+        // While escrowed the bot earns nobody anything.
+        let seller_expected = 10 * (seller_base + gold_rate) + 15 * seller_base;
+        let buyer_expected = 15 * buyer_base + 10 * (buyer_base + gold_rate);
+        assert_eq!(
+            accrual(&d).pending_rewards(&seller),
+            amt_for(seller_expected)
+        );
+        assert_eq!(accrual(&d).pending_rewards(&buyer), amt_for(buyer_expected));
+
+        accrual(&d).claim(&seller, &d.token_id, &d.registry_id);
+        accrual(&d).claim(&buyer, &d.token_id, &d.registry_id);
+        assert_eq!(lifetime(&d, &seller), seller_expected);
+        assert_eq!(lifetime(&d, &buyer), buyer_expected);
+        assert_eq!(registry_points(&d, &seller), seller_expected);
+        assert_eq!(registry_points(&d, &buyer), buyer_expected);
+    }
+
+    #[test]
+    fn cancelled_listing_returns_accrual_to_the_seller_from_cancellation() {
+        let d = deploy_all(Env::default());
+        let seller = accruing_user(&d, "relister");
+        let seller_base = bots(&d).get_user_total_rate(&seller);
+        let gold = bots(&d).admin_mint(&seller, &BotTier::Gold);
+        let gold_rate = bot_rate(&d, gold);
+
+        advance(&d.env, 4 * HOUR);
+        let listing =
+            d.marketplace
+                .list_bot(&seller, &gold, &(1000 * AMT), &d.token_id, &(7 * 24 * HOUR));
+        advance(&d.env, 6 * HOUR);
+        d.marketplace.cancel_listing(&seller, &listing);
+        advance(&d.env, 8 * HOUR);
+
+        accrual(&d).claim(&seller, &d.token_id, &d.registry_id);
+        assert_eq!(
+            lifetime(&d, &seller),
+            4 * (seller_base + gold_rate) + 6 * seller_base + 8 * (seller_base + gold_rate)
+        );
+    }
 }

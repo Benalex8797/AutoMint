@@ -76,6 +76,39 @@ let pending = accrual_client.pending_points(&user);
 
 ---
 
+### pending_rewards
+
+```rust
+pub fn pending_rewards(env: Env, user: Address) -> Result<i128, AccrualError>
+```
+
+Pending AMT for the whole account: the sum across every bot `user` owns of the AMT a `claim` would mint right now, in token base units (whole tokens × `amt_scale`). Counts carried points, points earned since the last claim/settle, and pending referral credit; points below `points_per_amt` are not counted. Read-only. Returns `0` for a user who has never started accruing.
+
+Errors:
+- `NotInitialized`: config is missing.
+- `ArithmeticOverflow`: the amount does not fit.
+
+Example:
+
+```rust
+let amt_base_units = accrual_client.pending_rewards(&user);
+```
+
+---
+
+### sync_rate / sync_rate_from_bot_nft
+
+```rust
+pub fn sync_rate(env: Env, user: Address) -> Result<u64, AccrualError>
+pub fn sync_rate_from_bot_nft(env: Env, user: Address, rate: u64) -> Result<u64, AccrualError>
+```
+
+Both settle what `user` earned at the stored rate, then switch to the new combined rate. `sync_rate` is permissionless and reads the rate from BotNFT. `sync_rate_from_bot_nft` is called by BotNFT on every mint, transfer, burn and tier-rate change. It takes the rate as an argument because a call from BotNFT back into BotNFT is re-entry, which Soroban rejects. Only the configured BotNFT contract can call it.
+
+The rate arithmetic (`rate × elapsed / 3600` with a carried sub-point remainder) is in `automint_common::accrual_math`, which is unit tested without a contract environment.
+
+---
+
 ### get_accrual_state
 
 ```rust
