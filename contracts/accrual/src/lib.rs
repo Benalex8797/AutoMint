@@ -552,6 +552,8 @@ impl AccrualContract {
         if result.is_err() || matches!(&result, Ok(Err(_))) {
             return Err(AccrualError::TokenConfigFailed);
         }
+        env.events()
+            .publish((symbol_short!("mint_lim"),), (max_per_window, window_ledgers));
         Ok(())
     }
 
@@ -597,7 +599,9 @@ impl AccrualContract {
             &env,
             soroban_sdk::Symbol::new(&env, "pause"),
             Vec::new(&env),
-        )
+        )?;
+        env.events().publish((symbol_short!("tok_pause"),), true);
+        Ok(())
     }
 
     /// Admin-only: unpause the token through this contract's contract auth.
@@ -606,7 +610,9 @@ impl AccrualContract {
             &env,
             soroban_sdk::Symbol::new(&env, "unpause"),
             Vec::new(&env),
-        )
+        )?;
+        env.events().publish((symbol_short!("tok_pause"),), false);
+        Ok(())
     }
 
     /// Admin-only: upgrade the token wasm through this contract's contract
