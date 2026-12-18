@@ -36,6 +36,19 @@ for a private channel, without including vulnerability details in the first mess
 
 These are targets, not guarantees; we will keep you updated if a timeline slips.
 
+## Severity and disclosure targets
+
+| Severity | Examples | Initial response | Mitigation target |
+| --- | --- | --- | --- |
+| Critical | Unauthorized transfer/mint or credential exposure | 1 business day | 7 days |
+| High | Reliable denial of service or broken accounting invariant | 3 business days | 14 days |
+| Medium | Limited data exposure or hard-to-exploit authorization flaw | 5 business days | 30 days |
+| Low | Defense-in-depth or documentation issue | 7 business days | Next planned release |
+
+Use GitHub private vulnerability reporting for the initial contact. Include the
+severity rationale and a safe reproduction; do not publish exploit details
+until the maintainer confirms a coordinated disclosure date.
+
 ## Scope
 
 In scope:
