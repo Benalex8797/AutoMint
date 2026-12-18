@@ -175,6 +175,27 @@ let bots = bot_nft_client.get_user_bots_detailed(&user);
 
 ---
 
+### balance_of / bots_of_owner
+
+```rust
+pub fn balance_of(env: Env, user: Address) -> u32
+pub fn bots_of_owner(env: Env, user: Address, start: u32, limit: u32) -> Result<Vec<u64>, BotNFTError>
+```
+
+Bounded enumeration of an owner's bots (#1590). `balance_of` is how many bots `user` owns. `bots_of_owner` returns up to `limit` ids from position `start` (0-based) of the owner's list, in ownership order; a `start` at or past the end returns an empty page. `limit` above `MAX_OWNER_PAGE_LIMIT` (50) fails with `RangeLimitExceeded`, so one call costs the same however many bots the owner holds.
+
+```rust
+let mut start = 0;
+loop {
+    let page = bot_nft_client.bots_of_owner(&user, &start, &50);
+    // ...
+    if page.len() < 50 { break; }
+    start += 50;
+}
+```
+
+---
+
 ### get_user_total_rate
 
 ```rust
@@ -188,6 +209,26 @@ Example:
 ```rust
 let rate = bot_nft_client.get_user_total_rate(&user);
 ```
+
+---
+
+### Tier supply caps
+
+```rust
+pub fn tier_supply(env: Env, tier: BotTier) -> u64
+pub fn tier_max_supply(env: Env, tier: BotTier) -> u64
+pub fn tier_remaining(env: Env, tier: BotTier) -> u64
+pub fn tier_cap(env: Env, tier: BotTier) -> u64
+pub fn set_tier_cap(env: Env, tier: BotTier, cap: u64) -> Result<(), BotNFTError>
+```
+
+Every paid tier (Bronze, Silver, Gold, Diamond) has a hard maximum live supply of `MAX_TIER_SUPPLY` (50), enforced on every mint path and on `upgrade_bot` (`SupplyCapExceeded`). Basic has no hard maximum, so the free onboarding mint is never blocked. The admin can set a lower cap per tier with `set_tier_cap` (`TierSoldOut` once reached); `0` removes it, and a value above the hard maximum fails with `CapAboveMaxSupply` (#1592).
+
+- `tier_max_supply`: the cap that applies, the lower of the hard maximum and the admin cap. `u64::MAX` means uncapped (Basic with no admin cap).
+- `tier_remaining`: `tier_max_supply - tier_supply`, or `u64::MAX` when uncapped. It now counts the hard maximum even when no admin cap is set.
+- `tier_cap`: the raw admin cap, `0` when unset.
+
+Burning a bot, or upgrading it out of a tier, frees its slot.
 
 ---
 
@@ -233,18 +274,42 @@ let admin = bot_nft_client.admin();
 pub fn burn(env: Env, bot_id: u64, owner: Address) -> Result<(), BotNFTError>
 ```
 
-Burn an existing bot NFT. Requires authorization from `owner`. Removes the bot from storage, decrements tier supply, updates the owner's bot list and tier index, decrements the registry count, and emits a `burn` event.
+Burn an existing bot NFT. Requires authorization from `owner`. Removes the bot from storage, decrements tier and total supply (freeing the slot for a new mint), updates the owner's bot list and tier index, decrements the registry count, and emits a `burn` event.
+
+Pending accrual is settled first (#1589): accrual's `sync_rate_from_bot_nft` credits everything earned at the owner's old rate, this bot included, up to the burn, then switches to the new rate. Unlike the best-effort sync on mint and transfer, a failed settlement reverts the whole burn, so a bot is never destroyed while it still counts toward the owner's rate.
 
 Errors:
 
 - `BotNotFound`: `bot_id` does not exist.
 - `NotOwner`: `owner` does not match the current owner of `bot_id`.
+- `AccrualSyncFailed`: accrual is wired but could not settle the owner (for example, the owner is frozen).
 
 Example:
 
 ```rust
 bot_nft_client.burn(&bot_id, &owner);
 ```
+
+---
+
+### upgrade_bot
+
+```rust
+pub fn upgrade_bot(env: Env, bot_id: u64, owner: Address) -> Result<BotTier, BotNFTError>
+```
+
+Upgrade a bot to the next tier (Basic → Bronze → Silver → Gold → Diamond) for the difference between the two tiers' prices, paid in the payment token (AMT) to this contract, instead of buying a new bot (#1591). The bot keeps its id, owner, minter, mint time, nickname and rolled traits; only the tier, and with it the base accrual rate, changes. The new tier's supply cap is checked before any payment, the old tier's slot is released, the tier index is updated, and the owner's accrual is settled at the old rate before the new one applies. Emits `upgrade` with `(bot_id, old_tier, new_tier, cost)`. Returns the new tier.
+
+Requires authorization from `owner`. A bot escrowed in a marketplace listing is owned by the marketplace and cannot be upgraded.
+
+| From | To | Cost (AMT) |
+| --- | --- | --- |
+| Basic | Bronze | 500 |
+| Bronze | Silver | 1,500 |
+| Silver | Gold | 5,500 |
+| Gold | Diamond | 17,500 |
+
+Errors: `NotInitialized`, `BotNotFound`, `NotOwner`, `MaxTierReached` (already Diamond), `SupplyCapExceeded` / `TierSoldOut` (next tier full), `AccrualSyncFailed`, or a token transfer failure when `owner` cannot cover the cost.
 
 ---
 
