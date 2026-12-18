@@ -62,6 +62,7 @@ import {
   getActiveListings,
   getUserListings,
   getUserRank,
+  getSeasonRank,
   getPendingPoints,
   getUserBots,
   getUserBotsDetailed,
@@ -1367,5 +1368,23 @@ describe("toBigIntOr (#484)", () => {
     expect(() => toBigIntOr("garbage", 7n, "opt")).toThrow(/"opt"/);
     expect(() => toBigIntOr({}, 7n, "opt")).toThrow(/"opt"/);
     expect(() => toBigIntOr(1.5, 7n, "opt")).toThrow(/"opt"/);
+  });
+});
+
+// #1452
+describe("getSeasonRank", () => {
+  it("returns the registry's season rank", async () => {
+    mockSimulate.mockResolvedValueOnce(3);
+    await expect(getSeasonRank(2, "GUSER")).resolves.toBe(3);
+  });
+
+  it("treats the unranked sentinel as null", async () => {
+    mockSimulate.mockResolvedValueOnce(4_294_967_295);
+    await expect(getSeasonRank(2, "GUSER")).resolves.toBeNull();
+  });
+
+  it("returns null when the registry has no get_season_rank yet", async () => {
+    mockSimulate.mockRejectedValueOnce(new Error("no such function get_season_rank"));
+    await expect(getSeasonRank(2, "GUSER")).resolves.toBeNull();
   });
 });

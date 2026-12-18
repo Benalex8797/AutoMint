@@ -99,6 +99,11 @@ export const qk = {
   ],
   /** The connected wallet's own standing (#1394). */
   rank: (address: string | null): QueryKey => ["rank", address],
+  seasonRank: (season: number | undefined, address: string | null): QueryKey => [
+    "seasonRank",
+    season,
+    address,
+  ],
   season: (): QueryKey => ["season"],
   leaderboardAccruals: (addresses: string[]): QueryKey => [
     "leaderboardAccruals",

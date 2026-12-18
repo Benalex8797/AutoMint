@@ -150,6 +150,7 @@ describe("aggregate API", () => {
   it("GET /api/health reports checkpoint and contract ids", async () => {
     seed();
     const res = await fetch(`${base}/api/health`);
+    expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.ok).toBe(true);
     expect(body.checkpoint_ledger).toBe(5008);
@@ -177,7 +178,9 @@ describe("aggregate API", () => {
     listen = srv;
     base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
 
-    const body = await fetch(`${base}/api/health`).then((res) => res.json());
+    const response = await fetch(`${base}/api/health`);
+    expect(response.status).toBe(503);
+    const body = await response.json();
     expect(body.ok).toBe(false);
     expect(body.liveness.ok).toBe(true);
     expect(body.readiness).toMatchObject({

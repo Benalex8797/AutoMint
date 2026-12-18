@@ -5,7 +5,7 @@ import dynamic from "next/dynamic";
 import clsx from "clsx";
 import { toast } from "sonner";
 import { Trophy } from "lucide-react";
-import { useLeaderboard, useRank, useSeason } from "@/hooks/useLeaderboard";
+import { useLeaderboard, useRank, useSeason, useSeasonRank } from "@/hooks/useLeaderboard";
 import { useLeaderboardAccruals } from "@/hooks/useLeaderboardAccruals";
 import { useProfiles } from "@/hooks/useProfiles";
 import { useWalletStore, selectPublicKey } from "@/store/walletStore";
@@ -54,6 +54,21 @@ export default function LeaderboardPage() {
   // #506 — the table only holds the top 50; this is how everyone else finds
   // out where they stand. Disabled while no wallet is connected.
   const { data: currentUserRank } = useRank();
+  // #1452 — where the user stands on the selected season's board. The table
+  // only pins this when the user is not already among the visible rows.
+  const { data: seasonRank } = useSeasonRank(activeSeason);
+  const pinnedRank =
+    seasonView
+      ? seasonRank && publicKey
+        ? {
+            address: publicKey,
+            username: currentUserRank?.username ?? "",
+            rank: seasonRank,
+            points: currentUserRank?.points ?? 0n,
+            pointsToNextRank: null,
+          }
+        : null
+      : currentUserRank ?? null;
 
   // #202 — surface load failures the same way the rest of the app does
   // (sonner toast), in addition to the inline ErrorState component.
@@ -184,7 +199,7 @@ export default function LeaderboardPage() {
         <LeaderboardTable
           users={leaderboardData.map((user, index) => ({ ...user, rank: index + 1 }))}
           currentAddress={publicKey}
-          currentUserRank={seasonView ? null : currentUserRank ?? null}
+          currentUserRank={pinnedRank}
           accrualStates={accrualStates}
           profiles={profiles}
         />

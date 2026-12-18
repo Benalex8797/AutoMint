@@ -75,14 +75,17 @@ export function createApiServer(opts: ApiOptions): express.Express {
   });
 
   app.get("/api/health", (_req, res) => {
-    res.json({
+    const body = {
       ok: true,
       network: config.network,
       checkpoint_ledger: db.latestLedger(),
       last_indexed_at: db.lastIndexedAt(),
       contracts: config.contracts,
       ...(opts.extraHealth ? opts.extraHealth() : {}),
-    });
+    };
+    // Probes and load balancers read the status code, not the body (#1446):
+    // report 503 whenever the indexer is not ready.
+    res.status(body.ok === false ? 503 : 200).json(body);
   });
 
   app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {

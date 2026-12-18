@@ -1352,6 +1352,27 @@ impl RegistryContract {
         Ok(UNRANKED)
     }
 
+    /// 1-based rank of `user` on the `season` board (#1452), found by scanning
+    /// that season's maintained `SeasonTop` list. Returns `u32::MAX`
+    /// ([`UNRANKED`]) when `user` is registered but not on that board, and
+    /// [`RegistryError::NotRegistered`] if `user` has no profile.
+    pub fn get_season_rank(env: Env, season: u32, user: Address) -> Result<u32, RegistryError> {
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::UserProfile(user.clone()))
+        {
+            return Err(RegistryError::NotRegistered);
+        }
+        let top = Self::load_season_top(&env, season);
+        for (idx, (addr, _)) in (0_u32..).zip(top.iter()) {
+            if addr == user {
+                return Ok(idx + 1);
+            }
+        }
+        Ok(UNRANKED)
+    }
+
     /// Cached count of registered users. A missing record (queried before
     /// `initialize()`) correctly defaults to 0 — zero registered users is
     /// the true state, not an error. Reconciled against the paged user
@@ -3227,6 +3248,38 @@ mod test {
         let (a, b): (Address, Address) = <(Address, Address)>::try_from_val(&env, &data).unwrap();
         assert_eq!(a, new_admin);
         assert_eq!(b, newer);
+    }
+
+    // ── #1452: season rank ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_get_season_rank_orders_by_season_points() {
+        let (env, _admin, client) = setup();
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+        let c = Address::generate(&env);
+        client.register(&a, &String::from_str(&env, "A"));
+        client.register(&b, &String::from_str(&env, "B"));
+        client.register(&c, &String::from_str(&env, "C"));
+        client.add_points(&a, &10_u64);
+        client.add_points(&b, &30_u64);
+        assert_eq!(client.get_season_rank(&0, &b), 1);
+        assert_eq!(client.get_season_rank(&0, &a), 2);
+        // Registered but with no season points: not on the board.
+        assert_eq!(client.get_season_rank(&0, &c), UNRANKED);
+    }
+
+    #[test]
+    fn test_get_season_rank_unregistered_and_empty_season() {
+        let (env, _admin, client) = setup();
+        let stranger = Address::generate(&env);
+        assert_eq!(
+            client.try_get_season_rank(&0, &stranger),
+            Err(Ok(RegistryError::NotRegistered))
+        );
+        let user = Address::generate(&env);
+        client.register(&user, &String::from_str(&env, "U"));
+        assert_eq!(client.get_season_rank(&9, &user), UNRANKED);
     }
 
     // ── #371: seasons ──────────────────────────────────────────────────────

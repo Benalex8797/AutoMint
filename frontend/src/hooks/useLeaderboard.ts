@@ -3,6 +3,7 @@ import {
   getLeaderboard,
   getLeaderboardForSeason,
   getSeason,
+  getSeasonRank,
   getUserRank,
   type UserRank,
 } from "@/lib/contracts";
@@ -66,6 +67,23 @@ export function useRank() {
     queryKey: qk.rank(publicKey),
     queryFn: () => (publicKey ? getUserRank(publicKey) : Promise.resolve(null)),
     enabled: !!publicKey,
+    refetchInterval: pollWhenVisible(),
+    staleTime: STALE_TIME.SHORT,
+    gcTime: GC_TIME.SHORT,
+  });
+}
+
+/**
+ * The connected wallet's rank on one season's board (#1452). Disabled without
+ * a wallet or a season.
+ */
+export function useSeasonRank(season: number | undefined) {
+  const publicKey = useWalletStore(selectPublicKey);
+
+  return useQuery<number | null>({
+    queryKey: qk.seasonRank(season, publicKey),
+    queryFn: () => (publicKey && season ? getSeasonRank(season, publicKey) : Promise.resolve(null)),
+    enabled: !!publicKey && season !== undefined && season > 0,
     refetchInterval: pollWhenVisible(),
     staleTime: STALE_TIME.SHORT,
     gcTime: GC_TIME.SHORT,
